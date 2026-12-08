@@ -802,7 +802,6 @@ if (!gotTheLock) {
                     res.on('data', (chunk) => data += chunk);
                     res.on('end', () => {
                         logToRenderer('info', 'main.js: Login response received - Status:', res.statusCode, 'Content-Type:', res.headers['content-type'], 'Data length:', data.length);
-                        logToRenderer('info', 'main.js: Login response data (first 500 chars):', data.substring(0, 500));
                         try {
                             const response = JSON.parse(data);
                             if (res.statusCode === 200) {
@@ -917,7 +916,7 @@ if (!gotTheLock) {
                             }
                         } catch (e) {
                             logToRenderer('info', 'main.js: Login failed - invalid JSON response:', e.message);
-                            logToRenderer('info', 'main.js: Raw response data that failed to parse:', data);
+                            logToRenderer('info', 'main.js: Raw response data that failed to parse (first 300 chars):', data.substring(0, 300));
                             resolve({ success: false, error: 'Invalid response from server' });
                         }
                     });
