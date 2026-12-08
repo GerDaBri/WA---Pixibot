@@ -12,7 +12,7 @@ const config = require('./config');
 const whatsappLogic = require('../bot/whatsapp-logic');
 
 // FASE 8: Importar nuevo sistema de logging
-const { initializeLogging, createLogger } = require('../bot/utils/logger');
+const { initializeLogging, createLogger, createAppLogFileTransport } = require('../bot/utils/logger');
 const { formatUserMessage, classifyError } = require('../bot/utils/error-handler');
 const SessionManager = require('../bot/managers/session-manager');
 
@@ -175,10 +175,28 @@ if (!gotTheLock) {
             })
         ),
         transports: [
-            new winston.transports.File({ filename: path.join(LOGS_DIR, 'app.log') }),
+            createAppLogFileTransport(LOGS_DIR),
             new winston.transports.Console()
         ]
     });
+    whatsappLogic.setLogger(logger);
+
+    // The persisted campaign carries the list of undelivered contacts (up to 20.000);
+    // logging it whole would flood app.log and the activity panel.
+    function summarizeCampaignForLog(campaign) {
+        if (!campaign || typeof campaign !== 'object') return campaign;
+        return {
+            id: campaign.id,
+            status: campaign.status,
+            sent: campaign.sent,
+            total: campaign.total,
+            currentIndex: campaign.currentIndex ?? campaign.config?.currentIndex,
+            failedCount: campaign.failedCount,
+            skippedCount: campaign.skippedCount,
+            restriction: campaign.restriction ?? null,
+            lastEvent: campaign.lastEvent ?? null
+        };
+    }
 
     // --- Main Window Creation ---
     function createWindow() {
@@ -228,7 +246,7 @@ if (!gotTheLock) {
                 if (campaign.id && campaign.status !== 'inactive') {
                     // Persist the final state before quitting
                     store.set('campaign', campaign);
-                    logToRenderer('info', 'main.js: Persisted campaign state on exit.', campaign);
+                    logToRenderer('info', 'main.js: Persisted campaign state on exit.', summarizeCampaignForLog(campaign));
                 }
                 //await whatsappLogic.destroyClientInstance();
                 app.isQuitting = true;
@@ -361,7 +379,7 @@ if (!gotTheLock) {
                 const campaign = whatsappLogic.getCampaignStatus();
                 if (campaign.id && campaign.status !== 'inactive') {
                     store.set('campaign', campaign);
-                    logToRenderer('info', 'main.js: Persisted campaign state on disconnect.', campaign);
+                    logToRenderer('info', 'main.js: Persisted campaign state on disconnect.', summarizeCampaignForLog(campaign));
                 }
                 if (mainWindow) mainWindow.webContents.send('disconnected', reason);
             },
@@ -374,7 +392,7 @@ if (!gotTheLock) {
         if (storedCampaign && (storedCampaign.status === 'running' || storedCampaign.status === 'paused')) {
             const cfg = storedCampaign.config;
             if (cfg && typeof cfg.pausaCada !== 'undefined' && typeof cfg.excelPath === 'string' && cfg.excelPath.length > 0) {
-                logToRenderer('info', 'main.js: Detected a valid persisted campaign on startup.', storedCampaign);
+                logToRenderer('info', 'main.js: Detected a valid persisted campaign on startup.', summarizeCampaignForLog(storedCampaign));
                 whatsappLogic.restartSendingFromState(storedCampaign, (progress) => {
                     if (progress && progress.id) store.set('campaign', progress);
                     if (mainWindow) {
@@ -576,7 +594,7 @@ if (!gotTheLock) {
                 const campaign = whatsappLogic.getCampaignStatus();
                 if (campaign.id && campaign.status !== 'inactive') {
                     store.set('campaign', campaign);
-                    logToRenderer('info', 'main.js: Persisted campaign state on disconnect.', campaign);
+                    logToRenderer('info', 'main.js: Persisted campaign state on disconnect.', summarizeCampaignForLog(campaign));
                 }
                 if (mainWindow) mainWindow.webContents.send('disconnected', reason);
             },
@@ -695,7 +713,7 @@ if (!gotTheLock) {
                     const campaign = whatsappLogic.getCampaignStatus();
                     if (campaign.id && campaign.status !== 'inactive') {
                         store.set('campaign', campaign);
-                        logToRenderer('info', 'main.js: Persisted campaign state on disconnect.', campaign);
+                        logToRenderer('info', 'main.js: Persisted campaign state on disconnect.', summarizeCampaignForLog(campaign));
                     }
                     if (mainWindow) mainWindow.webContents.send('disconnected', reason);
                 },
@@ -1468,7 +1486,7 @@ if (!gotTheLock) {
         const campaign = whatsappLogic.getCampaignStatus();
         if (campaign.id && campaign.status !== 'inactive') {
             store.set('campaign', campaign);
-            logToRenderer('info', 'main.js: Persisted campaign state on force quit.', campaign);
+            logToRenderer('info', 'main.js: Persisted campaign state on force quit.', summarizeCampaignForLog(campaign));
         }
         app.isQuitting = true;
         app.quit();

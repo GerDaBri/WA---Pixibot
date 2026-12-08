@@ -372,7 +372,7 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
                     this._backupCredentials();
                 }
 
-                this.externalLogger?.info(`Baileys Adapter: Credentials saved, disk verified: ${hasCredsOnDisk}`);
+                this.externalLogger?.debug(`Baileys Adapter: Credentials saved, disk verified: ${hasCredsOnDisk}`);
             } catch (error) {
                 console.error('baileys-adapter: ERROR saving credentials:', error.message);
                 this.externalLogger?.error(`Baileys Adapter: Failed to save credentials: ${error.message}`);
@@ -742,7 +742,7 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
 
             fs.copyFileSync(credsPath, backupPath);
             console.log(`baileys-adapter: _backupCredentials: Backup created for user ${credsData.me.id}`);
-            this.externalLogger?.info(`Baileys Adapter: Credentials backup created for ${credsData.me.id}`);
+            this.externalLogger?.debug(`Baileys Adapter: Credentials backup created for ${credsData.me.id}`);
             return true;
         } catch (error) {
             console.error('baileys-adapter: _backupCredentials error:', error.message);

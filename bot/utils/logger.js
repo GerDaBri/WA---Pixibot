@@ -37,6 +37,26 @@ const DEFAULT_CONFIG = {
     timestampFormat: 'YYYY-MM-DD HH:mm:ss.SSS'
 };
 
+// app.log: el que el cliente manda cuando hay un problema; tiene que quedar acotado.
+const APP_LOG_MAX_BYTES = 5 * 1024 * 1024;
+const APP_LOG_MAX_FILES = 3;
+const APP_LOG_LEVEL = 'info';
+
+/**
+ * Transporte único de app.log. app.log es siempre el más reciente (tailable) y
+ * las copias viejas quedan como app1.log y app2.log.
+ */
+function createAppLogFileTransport(logsDir, overrides = {}) {
+    return new winston.transports.File({
+        filename: path.join(logsDir, 'app.log'),
+        level: APP_LOG_LEVEL,
+        maxsize: APP_LOG_MAX_BYTES,
+        maxFiles: APP_LOG_MAX_FILES,
+        tailable: true,
+        ...overrides
+    });
+}
+
 // Instancia singleton del logger principal
 let mainLogger = null;
 let logsDirectory = null;
@@ -370,6 +390,10 @@ module.exports = {
     createLogger,
     getLogsDirectory,
     closeLogging,
+    createAppLogFileTransport,
+    APP_LOG_MAX_BYTES,
+    APP_LOG_MAX_FILES,
+    APP_LOG_LEVEL,
     Logger,
     LOG_LEVELS
 };
