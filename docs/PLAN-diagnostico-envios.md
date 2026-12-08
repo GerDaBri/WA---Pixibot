@@ -1,6 +1,6 @@
 # Plan: diagnóstico de envíos y protección ante bloqueos de WhatsApp
 
-Estado: en revisión (sin aprobar).
+Estado: hecho el 8-dic-2026, sin merge (D4). Ramas `feat/diagnostico-envios` en la app y en `licencias-server`. Falta probar en Electron real y desplegar.
 Repos: `WA---Pixibot` (app de escritorio) y `licencias-server` (nuevo repo local, armado desde el respaldo `licencias.mievento.us_20261208_214017.zip`).
 
 ## Lo que entendí
@@ -177,3 +177,33 @@ Criterios:
 
 ## Despliegue (lo prepara el plan, no lo ejecuta)
 Orden: primero el servidor (SQL de tablas nuevas, archivos y clave nueva) y después la publicación de la app. La app tolera un servidor viejo, pero sin el servidor no llegan los reportes.
+
+## Desvíos y hallazgos
+
+### Qué cambió respecto del plan
+- Simulación sobre app2: 7 pausas y 638 intentos evitados, no 6 y 625. La regla aprobada conserva el aviso al reanudar y pausa al primer rechazo; el cruce previo pedía 3 rechazos en cada reanudación.
+- Los números de contacto se tapan al escribir `app.log`, no solo al armar el diagnóstico (la auditoría encontró 13 teléfonos reales que se escapaban del tapado por patrones). El diagnóstico vuelve a tapar toda corrida de 8 o más dígitos con separadores. Quedan visibles los ids `campaign-…` y las fechas ISO; quedan tapadas las IP y las fechas con barras.
+- `/report` guarda los reportes válidos de un lote y rechaza solo los inválidos; el período se ajusta a la hora del servidor. Tope diario de 500 filas por equipo, retención de 180 días para reportes y tope total de 2 GB para diagnósticos (507).
+- Rotación de clave (D2): el token firmado con la clave anterior se acepta solo si se emitió antes de la rotación (`JWT_ROTATION_STARTED_AT`) y con vida de hasta 366 días.
+- Lista de no entregados: se anota en un archivo aparte por contacto y se guarda completa al pausar, detener, terminar o cerrar; no viaja en cada aviso de progreso.
+- Campañas guardadas por la versión anterior: la diferencia sin dato se muestra como «Sin detalle» y no entra en la tasa.
+- Evento nuevo `paused_session` (sesión de WhatsApp cerrada).
+- Panel: etiquetas legibles para los tipos de error; los números sin WhatsApp no cuentan como falla.
+- La exportación de no entregados la hace el proceso principal (`export-failed-contacts`), no la pantalla.
+- protobufjs de libsignal forzado a 6.11.6 con `overrides` (los 3 avisos críticos de `npm audit` venían de ahí).
+- MariaDB 11.4.4 portable para el servidor local (GPL, en `%LOCALAPPDATA%mariadb-portable`).
+
+### Lo que el plan no preveía
+- Un contacto fallido seguido de una pausa quedaba contado como fallido y como enviado: arreglado en la causa (`currentIndex`).
+- Dos registros escribían el mismo `app.log` (uno sin rotar): queda uno solo.
+- La app escribía en `app.log` el texto completo de los mensajes: ahora solo su largo.
+- Detener durante un envío rechazado dejaba la campaña pausada: gana la detención.
+- Los instaladores empaquetaban toda `dist/`, incluidos los instaladores anteriores (el 1.1.1 publicado pesa 208 MB; los nuevos, 140 MB).
+
+### Auditoría
+Dos rondas. Ronda 1: 4 hallazgos reales (tapado, lote completo perdido con un 400, volumen sin tope en `app_reports`, cifras de campañas restauradas) y 10 menores. Ronda 2: 13 de 14 cerrados; el resto (separadores `,` `_` y de ancho cero) se cerró después sin re-auditar. Límite declarado: separadores `:` entre grupos de dígitos.
+
+### Pendiente
+- Probar en Electron real: exportar no entregados, enviar diagnóstico y guardado del token renovado.
+- Decisiones del líder: aviso de bloqueo por número y no por campaña; borrar `validate_license.php`; plan aparte para el panel de admin.
+- Despliegue: `docs/DESPLIEGUE-PROXIMO.md` de cada repo; el servidor antes que la app.
