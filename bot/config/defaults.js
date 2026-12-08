@@ -174,7 +174,9 @@ const BAILEYS_CONFIG = {
     FIRE_INIT_QUERIES: true,
     GENERATE_HIGH_QUALITY_LINK_PREVIEW: false,
     SYNC_FULL_HISTORY: false,
-    MARK_ONLINE_ON_CONNECT: true,
+    // Keep the account appearing offline on connect so notifications still reach the
+    // phone and the session looks less like an always-online bot (anti-ban).
+    MARK_ONLINE_ON_CONNECT: false,
 
     // Reintentos
     RETRY_REQUEST_DELAY_MS: 250,

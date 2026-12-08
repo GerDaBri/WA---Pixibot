@@ -106,7 +106,11 @@ function App() {
 
             window.electronAPI.on('log-message', (message) => {
                 console.log("App.js: log-message listener fired with:", message); // Add this line
-                setLogs((prevLogs) => [...prevLogs, message]);
+                // Cap the in-memory log buffer to avoid unbounded growth in long campaigns
+                setLogs((prevLogs) => {
+                    const next = [...prevLogs, message];
+                    return next.length > 5000 ? next.slice(-5000) : next;
+                });
             });
 
             window.electronAPI.on('session-cleared', () => {
@@ -325,6 +329,7 @@ function App() {
                 window.electronAPI.removeAllListeners('ready');
                 window.electronAPI.removeAllListeners('auth-failure');
                 window.electronAPI.removeAllListeners('disconnected');
+                window.electronAPI.removeAllListeners('browser-closed');
                 window.electronAPI.removeAllListeners('log-message');
                 window.electronAPI.removeAllListeners('session-cleared');
             }
@@ -479,8 +484,14 @@ function App() {
         console.log("🔄 App.js: handleNextStep called - current step:", currentStep, "will become:", currentStep + 1);
         const newConfig = { ...(campaign ? campaign.config : {}), ...configUpdate };
         if (window.electronAPI) {
-            const updatedCampaign = await window.electronAPI.saveCampaignConfig(newConfig);
-            setCampaign(updatedCampaign);
+            try {
+                const updatedCampaign = await window.electronAPI.saveCampaignConfig(newConfig);
+                setCampaign(updatedCampaign);
+            } catch (error) {
+                console.error("App.js: saveCampaignConfig failed:", error);
+                alert("No se pudo guardar la configuración. Inténtalo de nuevo.");
+                return; // Do not advance to the next step if the save failed
+            }
         }
         const newStep = currentStep + 1;
         console.log("📍 App.js: Setting currentStep to:", newStep);

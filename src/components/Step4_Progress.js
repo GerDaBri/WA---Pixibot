@@ -410,14 +410,17 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
         console.log("Saving advanced settings:", configToSave);
         try {
             const result = await window.electronAPI.updateCampaignConfig(configToSave);
-            if (result.success) {
+            if (result && result.success) {
                 alert("Configuración avanzada guardada y aplicada con éxito!");
             } else {
-                alert(`Error al guardar: ${result.error}`);
+                alert(`Error al guardar: ${result ? result.error : 'Error desconocido'}`);
+                // Revert local edits so the form doesn't show unsaved values as if they were saved
+                setAdvancedConfig(prev => ({ ...prev, ...campaign.config }));
             }
         } catch (error) {
             console.error("Error calling updateCampaignConfig:", error);
             alert("Se produjo un error inesperado al guardar la configuración.");
+            setAdvancedConfig(prev => ({ ...prev, ...campaign.config }));
         } finally {
             setIsSaving(false);
         }

@@ -42,9 +42,29 @@ const VIDEO_EXTENSIONS = ['.mp4', '.mov', '.avi'];
 // Audio extensions
 const AUDIO_EXTENSIONS = ['.mp3', '.ogg', '.wav'];
 
-// Updated fallback version - must be kept current when WhatsApp rejects old versions (405)
-// Source: https://github.com/WhiskeySockets/Baileys/blob/master/src/Defaults/index.ts
-const FALLBACK_WA_VERSION = [2, 3000, 1035194821];
+// Hardcoded fallback floor for the WhatsApp Web protocol version. Used only as a last
+// resort when both dynamic sources (WhatsApp sw.js and the Baileys repo) are unreachable.
+// Using a version that is too OLD makes WhatsApp reject the connection with a 405 error.
+// Verified current on 2026-06-15: [2, 3000, 1035194821] (matches fetchLatestBaileysVersion).
+// We also compare against the version bundled with the installed Baileys library and keep
+// whichever revision is higher, so upgrading the library can only raise this floor — never
+// lower it — and the fallback stays reasonably fresh as the dependency is updated.
+// Source: https://github.com/WhiskeySockets/Baileys/blob/master/src/Defaults/baileys-version.json
+let FALLBACK_WA_VERSION = [2, 3000, 1035194821];
+try {
+    const bundledVersion = require('@whiskeysockets/baileys/lib/Defaults/baileys-version.json');
+    if (Array.isArray(bundledVersion?.version) && bundledVersion.version.length === 3 &&
+        bundledVersion.version[2] > FALLBACK_WA_VERSION[2]) {
+        FALLBACK_WA_VERSION = bundledVersion.version;
+    }
+} catch (err) {
+    // Bundled version file not available (library restructured) - keep hardcoded fallback
+}
+
+// Persistent number-validation cache tuning (anti-ban: avoid re-querying onWhatsApp())
+const NUMBER_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;  // entries expire after 7 days
+const NUMBER_CACHE_MAX_ENTRIES = 200000;              // hard cap to bound disk/memory usage
+const NUMBER_CACHE_SAVE_DEBOUNCE_MS = 5000;           // coalesce disk writes
 
 /**
  * Fetch the latest WhatsApp Web version with multiple fallback sources.
@@ -140,6 +160,17 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
         });
         // Message retry cache to prevent infinite retry loops
         this.msgRetryCounterCache = new NodeCache({ stdTTL: 60 * 60, checkperiod: 60 });
+
+        // Persistent cache of onWhatsApp() lookups (anti-ban): survives restarts so we don't
+        // re-query the same numbers across sessions. Backed by a JSON file on disk, pruned by
+        // age (TTL) and bounded in size. See _loadNumberCache / _saveNumberCache.
+        this.numberCache = {};            // jid -> { exists: boolean, ts: number }
+        this.numberCacheFile = null;      // resolved during initialize (lives outside the session dir)
+        this.numberCacheDirty = false;    // pending unsaved changes
+        this.numberCacheSaveTimer = null; // debounce timer for disk writes
+
+        // Whether to send a human-like typing indicator before each message (anti-ban)
+        this.simulateTyping = true;
     }
 
     /**
@@ -167,6 +198,11 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
         console.log('baileys-adapter: Initializing...');
         this.sessionPath = sessionPath;
         this.isDestroying = false;
+
+        // Resolve and load the persistent number-validation cache. Stored OUTSIDE the session
+        // directory (in its parent) so it survives logout/session-clear and app restarts.
+        this.numberCacheFile = path.join(path.dirname(sessionPath), 'number-validation-cache.json');
+        this._loadNumberCache();
 
         // Store callbacks
         if (callbacks.onQrCode) this.on('qr', callbacks.onQrCode);
@@ -210,7 +246,7 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
             emitOwnEvents: false,
             generateHighQualityLinkPreview: false,
             syncFullHistory: false,
-            markOnlineOnConnect: true,
+            markOnlineOnConnect: false,
             // Message retry counter cache to prevent infinite loops
             msgRetryCounterCache: this.msgRetryCounterCache,
             // Retry failed messages
@@ -970,7 +1006,7 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
                 emitOwnEvents: false,
                 generateHighQualityLinkPreview: false,
                 syncFullHistory: false,
-                markOnlineOnConnect: true,
+                markOnlineOnConnect: false,
                 msgRetryCounterCache: this.msgRetryCounterCache,
                 retryRequestDelayMs: 250,
                 getMessage: async (key) => undefined
@@ -1024,11 +1060,22 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
             throw new Error('WhatsApp client is not connected');
         }
 
+        // Capture the current socket so we can detect a reconnect/destroy that swaps or
+        // nulls it during the async typing window below.
+        const sock = this.sock;
         const jid = this.formatJID(phoneNumber, countryCode);
         console.log(`baileys-adapter: Sending text message to ${jid}`);
 
         try {
-            const result = await this.sock.sendMessage(jid, { text });
+            // Human-like typing indicator before sending (anti-ban)
+            if (this.simulateTyping) {
+                await this._simulateTyping(jid, text);
+            }
+            // Connection may have dropped/swapped during typing - re-verify before sending
+            if (this.sock !== sock || this.connectionState !== 'connected') {
+                throw new Error('WhatsApp client is not connected');
+            }
+            const result = await sock.sendMessage(jid, { text });
             console.log(`baileys-adapter: Message sent successfully to ${jid}`);
             return result;
         } catch (error) {
@@ -1054,6 +1101,8 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
             throw new Error(`Media file not found: ${mediaPath}`);
         }
 
+        // Capture the current socket to detect a reconnect/destroy during the typing window
+        const sock = this.sock;
         const jid = this.formatJID(phoneNumber, countryCode);
         const ext = path.extname(mediaPath).toLowerCase();
         const mimetype = MIME_TYPES[ext] || 'application/octet-stream';
@@ -1096,7 +1145,15 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
                 };
             }
 
-            const result = await this.sock.sendMessage(jid, messageContent);
+            // Human-like typing/recording indicator before sending (anti-ban)
+            if (this.simulateTyping) {
+                await this._simulateTyping(jid, caption);
+            }
+            // Connection may have dropped/swapped during typing - re-verify before sending
+            if (this.sock !== sock || this.connectionState !== 'connected') {
+                throw new Error('WhatsApp client is not connected');
+            }
+            const result = await sock.sendMessage(jid, messageContent);
             console.log(`baileys-adapter: Media sent successfully to ${jid}`);
             return result;
         } catch (error) {
@@ -1114,6 +1171,13 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
 
         // Stop health check interval
         this._stopConnectionHealthCheck();
+
+        // Flush any pending number-cache writes to disk before tearing down
+        if (this.numberCacheSaveTimer) {
+            clearTimeout(this.numberCacheSaveTimer);
+            this.numberCacheSaveTimer = null;
+        }
+        this._saveNumberCache();
 
         if (this.sock) {
             try {
@@ -1186,6 +1250,159 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
         } catch (error) {
             console.error(`baileys-adapter: Error checking if ${phoneNumber} is registered:`, error.message);
             return false;
+        }
+    }
+
+    /**
+     * Check whether a number is registered on WhatsApp, with caching and a clear
+     * distinction between "not registered" and "could not verify".
+     * Sending to non-existent numbers is a strong ban signal, so the campaign loop
+     * uses this to skip them before sending.
+     * @param {string} phoneNumber - Phone number to check
+     * @param {string} countryCode - Country code (optional)
+     * @returns {Promise<{exists: boolean, checked: boolean}>}
+     *   - checked=false means the check could not be performed (transient/connection error);
+     *     callers should fail open and attempt the send rather than dropping a valid number.
+     */
+    async checkNumberRegistered(phoneNumber, countryCode = '') {
+        if (!this.sock || this.connectionState !== 'connected') {
+            return { exists: false, checked: false };
+        }
+
+        const jid = this.formatJID(phoneNumber, countryCode);
+
+        // Return cached result if available (avoids re-querying duplicate numbers, even
+        // across app restarts thanks to the on-disk cache)
+        const cached = this._getCachedNumber(jid);
+        if (cached !== undefined) {
+            return { exists: cached, checked: true };
+        }
+
+        try {
+            const numberPart = jid.replace('@s.whatsapp.net', '');
+            const results = await this.sock.onWhatsApp(numberPart);
+            const entry = Array.isArray(results) ? results[0] : undefined;
+            const exists = !!(entry && entry.exists);
+            this._setCachedNumber(jid, exists);
+            return { exists, checked: true };
+        } catch (error) {
+            console.error(`baileys-adapter: checkNumberRegistered error for ${phoneNumber}:`, error.message);
+            this.externalLogger?.warn(`Baileys Adapter: Could not verify number ${phoneNumber}: ${error.message}`);
+            return { exists: false, checked: false };
+        }
+    }
+
+    /**
+     * Simulate human-like typing before sending a message (anti-ban heuristic).
+     * Sends a 'composing' presence, waits a short randomized time scaled to message
+     * length, then 'paused'. Failures here must never block the actual send.
+     * @param {string} jid - Target JID
+     * @param {string} text - Message text/caption (used to scale typing duration)
+     */
+    async _simulateTyping(jid, text = '') {
+        try {
+            await this.sock.sendPresenceUpdate('composing', jid);
+
+            const length = String(text || '').length;
+            // 1.2s base + ~40ms/char + up to 1.5s jitter, capped at 5s
+            const typingMs = Math.min(5000, 1200 + length * 40 + Math.floor(Math.random() * 1500));
+            await new Promise(resolve => setTimeout(resolve, typingMs));
+
+            await this.sock.sendPresenceUpdate('paused', jid);
+        } catch (error) {
+            // Non-fatal: typing simulation must never prevent message delivery
+            console.log('baileys-adapter: typing simulation skipped:', error.message);
+        }
+    }
+
+    /**
+     * Load the persistent number-validation cache from disk, dropping expired/invalid entries.
+     */
+    _loadNumberCache() {
+        try {
+            if (this.numberCacheFile && fs.existsSync(this.numberCacheFile)) {
+                const raw = fs.readFileSync(this.numberCacheFile, 'utf8');
+                const data = JSON.parse(raw);
+                const now = Date.now();
+                const fresh = {};
+                let count = 0;
+                for (const [jid, entry] of Object.entries(data)) {
+                    if (entry && typeof entry.ts === 'number' && typeof entry.exists === 'boolean' &&
+                        (now - entry.ts) < NUMBER_CACHE_TTL_MS) {
+                        fresh[jid] = entry;
+                        count++;
+                    }
+                }
+                this.numberCache = fresh;
+                console.log(`baileys-adapter: Loaded ${count} cached number validations from disk`);
+                this.externalLogger?.info(`Baileys Adapter: Loaded ${count} cached number validations from disk`);
+            } else {
+                this.numberCache = {};
+            }
+        } catch (error) {
+            console.error('baileys-adapter: Failed to load number cache:', error.message);
+            this.numberCache = {};
+        }
+    }
+
+    /**
+     * Get a cached number-existence result, or undefined if absent/expired.
+     * @returns {boolean|undefined}
+     */
+    _getCachedNumber(jid) {
+        const entry = this.numberCache[jid];
+        if (!entry) return undefined;
+        if ((Date.now() - entry.ts) >= NUMBER_CACHE_TTL_MS) {
+            delete this.numberCache[jid];
+            this.numberCacheDirty = true;
+            return undefined;
+        }
+        return entry.exists;
+    }
+
+    /**
+     * Store a number-existence result and schedule a debounced disk write.
+     */
+    _setCachedNumber(jid, exists) {
+        this.numberCache[jid] = { exists, ts: Date.now() };
+        this.numberCacheDirty = true;
+        this._scheduleNumberCacheSave();
+    }
+
+    /**
+     * Schedule a debounced save of the number cache to disk.
+     */
+    _scheduleNumberCacheSave() {
+        if (this.numberCacheSaveTimer) return;
+        this.numberCacheSaveTimer = setTimeout(() => {
+            this.numberCacheSaveTimer = null;
+            this._saveNumberCache();
+        }, NUMBER_CACHE_SAVE_DEBOUNCE_MS);
+        // Don't let this timer keep the event loop / process alive
+        if (typeof this.numberCacheSaveTimer.unref === 'function') {
+            this.numberCacheSaveTimer.unref();
+        }
+    }
+
+    /**
+     * Persist the number cache to disk (atomic temp-file write + rename), pruning to the
+     * newest NUMBER_CACHE_MAX_ENTRIES by timestamp to bound disk/memory usage.
+     */
+    _saveNumberCache() {
+        if (!this.numberCacheFile || !this.numberCacheDirty) return;
+        try {
+            let entries = Object.entries(this.numberCache);
+            if (entries.length > NUMBER_CACHE_MAX_ENTRIES) {
+                entries.sort((a, b) => b[1].ts - a[1].ts);
+                entries = entries.slice(0, NUMBER_CACHE_MAX_ENTRIES);
+                this.numberCache = Object.fromEntries(entries);
+            }
+            const tmpFile = `${this.numberCacheFile}.tmp`;
+            fs.writeFileSync(tmpFile, JSON.stringify(this.numberCache));
+            fs.renameSync(tmpFile, this.numberCacheFile);
+            this.numberCacheDirty = false;
+        } catch (error) {
+            console.error('baileys-adapter: Failed to save number cache:', error.message);
         }
     }
 
@@ -1470,7 +1687,7 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
                 emitOwnEvents: false,
                 generateHighQualityLinkPreview: false,
                 syncFullHistory: false,
-                markOnlineOnConnect: true,
+                markOnlineOnConnect: false,
                 msgRetryCounterCache: this.msgRetryCounterCache,
                 retryRequestDelayMs: 250,
                 getMessage: async (key) => undefined
@@ -1479,13 +1696,15 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
             this._setupEventListeners();
 
             // Wait for connection to establish (max 30 seconds)
+            let checkConnection = null;
             const connectionResult = await new Promise((resolve) => {
                 const timeout = setTimeout(() => {
                     console.log('baileys-adapter: Silent reconnect timeout');
+                    if (checkConnection) clearInterval(checkConnection);
                     resolve(false);
                 }, 30000);
 
-                const checkConnection = setInterval(() => {
+                checkConnection = setInterval(() => {
                     if (this.connectionState === 'connected') {
                         clearTimeout(timeout);
                         clearInterval(checkConnection);
@@ -1499,6 +1718,8 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
                     }
                 }, 500);
             });
+            // Safety net: ensure the polling interval is cleared on every code path
+            if (checkConnection) clearInterval(checkConnection);
 
             if (connectionResult) {
                 console.log(`[${timestamp}] baileys-adapter: Silent reconnection successful!`);

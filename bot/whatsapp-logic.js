@@ -47,6 +47,21 @@ let reconnectTimeout = null;
 // Campaign abort controller - used to cancel pending async operations
 let campaignAbortController = null;
 
+// ----------------------------------------------------------------------------
+// Media-send tuning (anti-duplicate + size guard)
+// ----------------------------------------------------------------------------
+// For media, the per-attempt timeout is scaled by file size so a large upload's FIRST
+// attempt rarely expires. A media timeout is intentionally NOT retried (the upload may
+// already have completed on WhatsApp's side), so a generous first attempt avoids both
+// duplicate deliveries and premature failures.
+const MEDIA_TIMEOUT_BASE_MS = 30000;            // base allowance for any media upload
+const MEDIA_TIMEOUT_MAX_MS = 180000;            // cap a single media attempt at 3 minutes
+const MEDIA_UPLOAD_BYTES_PER_MS = 100;          // assume ~100 KB/s effective upload (conservative)
+// WhatsApp media size limits (approximate, standard clients)
+const MEDIA_MAX_BYTES = 16 * 1024 * 1024;       // photos / videos / audio (~16 MB)
+const DOCUMENT_MAX_BYTES = 100 * 1024 * 1024;   // documents (~100 MB)
+const NON_DOCUMENT_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.mp4', '.mov', '.avi', '.mp3', '.ogg', '.wav'];
+
 // ============================================================================
 // CAMPAIGN STATE
 // ============================================================================
@@ -683,6 +698,112 @@ function isSessionClosedError(error) {
 }
 
 /**
+ * Detect if an error indicates WhatsApp is rate-limiting the account.
+ * Retrying these fast would worsen ban risk, so they are handled with a cooldown.
+ */
+function isRateLimitError(error) {
+    if (!error) return false;
+    const statusCode = error?.output?.statusCode ?? error?.data?.statusCode ?? error?.statusCode;
+    if (statusCode === 429) return true;
+    const message = (error.message || '').toLowerCase();
+    return message.includes('rate-overlimit') ||
+           message.includes('rate overlimit') ||
+           message.includes('rate limit') ||
+           message.includes('rate-limit') ||
+           message.includes('too many requests');
+}
+
+// ============================================================================
+// BAN-RISK MONITOR (adaptive throttling + auto-pause)
+// ============================================================================
+
+// Default thresholds; each is overridable via the campaign config.
+const RISK_DEFAULTS = {
+    rateLimitWindowMs: 10 * 60 * 1000,      // sliding window for counting rate-limit hits
+    maxRateLimitsInWindow: 5,               // >= this many in the window -> auto-pause
+    maxConsecutiveRateLimits: 3,            // >= this many in a row -> auto-pause
+    rateLimitCooldownBaseMs: 5 * 60 * 1000, // base cooldown per rate-limit hit (scales up)
+    rateLimitCooldownMaxMs: 30 * 60 * 1000, // cap on a single cooldown
+    throttleStepMs: 2000,                   // extra inter-message delay added per throttle level
+    maxThrottleLevel: 5,                    // cap (so at most +10s extra delay)
+    maxConsecutiveFailures: 10              // >= this many failed sends in a row -> auto-pause
+};
+
+let riskMonitor = {
+    rateLimitTimestamps: [],
+    consecutiveRateLimits: 0,
+    consecutiveFailures: 0,
+    throttleLevel: 0
+};
+
+function resetRiskMonitor() {
+    riskMonitor = {
+        rateLimitTimestamps: [],
+        consecutiveRateLimits: 0,
+        consecutiveFailures: 0,
+        throttleLevel: 0
+    };
+}
+
+function getRiskConfig() {
+    const cfg = campaignState.config || {};
+    return {
+        rateLimitWindowMs: cfg.rateLimitWindowMs ?? RISK_DEFAULTS.rateLimitWindowMs,
+        maxRateLimitsInWindow: cfg.maxRateLimitsInWindow ?? RISK_DEFAULTS.maxRateLimitsInWindow,
+        maxConsecutiveRateLimits: cfg.maxConsecutiveRateLimits ?? RISK_DEFAULTS.maxConsecutiveRateLimits,
+        rateLimitCooldownBaseMs: cfg.rateLimitCooldownBaseMs ?? RISK_DEFAULTS.rateLimitCooldownBaseMs,
+        rateLimitCooldownMaxMs: cfg.rateLimitCooldownMaxMs ?? RISK_DEFAULTS.rateLimitCooldownMaxMs,
+        throttleStepMs: cfg.throttleStepMs ?? RISK_DEFAULTS.throttleStepMs,
+        maxThrottleLevel: cfg.maxThrottleLevel ?? RISK_DEFAULTS.maxThrottleLevel,
+        maxConsecutiveFailures: cfg.maxConsecutiveFailures ?? RISK_DEFAULTS.maxConsecutiveFailures
+    };
+}
+
+/** Record a successful send: clears failure counters and relaxes throttling. */
+function recordSendSuccess() {
+    riskMonitor.consecutiveFailures = 0;
+    riskMonitor.consecutiveRateLimits = 0;
+    if (riskMonitor.throttleLevel > 0) riskMonitor.throttleLevel--;
+}
+
+/** Record a failed send. isRateLimit tightens throttling more aggressively. */
+function recordSendFailure(isRateLimit) {
+    const cfg = getRiskConfig();
+    riskMonitor.consecutiveFailures++;
+    if (isRateLimit) {
+        riskMonitor.rateLimitTimestamps.push(Date.now());
+        riskMonitor.consecutiveRateLimits++;
+        riskMonitor.throttleLevel = Math.min(cfg.maxThrottleLevel, riskMonitor.throttleLevel + 2);
+    } else {
+        riskMonitor.throttleLevel = Math.min(cfg.maxThrottleLevel, riskMonitor.throttleLevel + 1);
+    }
+}
+
+/** Extra delay (ms) to add to each inter-message gap based on current throttle level. */
+function getThrottleExtraMs() {
+    const cfg = getRiskConfig();
+    return riskMonitor.throttleLevel * cfg.throttleStepMs;
+}
+
+/** Cooldown (ms) to wait after a rate-limit hit; grows with consecutive hits. */
+function getRateLimitCooldownMs() {
+    const cfg = getRiskConfig();
+    const scaled = cfg.rateLimitCooldownBaseMs * Math.max(1, riskMonitor.consecutiveRateLimits);
+    return Math.min(cfg.rateLimitCooldownMaxMs, scaled);
+}
+
+/** Whether sustained rate-limiting/failures warrant auto-pausing the campaign. */
+function shouldAutoPauseForRisk() {
+    const cfg = getRiskConfig();
+    const now = Date.now();
+    riskMonitor.rateLimitTimestamps = riskMonitor.rateLimitTimestamps.filter(ts => (now - ts) < cfg.rateLimitWindowMs);
+    if (riskMonitor.consecutiveRateLimits >= cfg.maxConsecutiveRateLimits) return true;
+    if (riskMonitor.rateLimitTimestamps.length >= cfg.maxRateLimitsInWindow) return true;
+    if (riskMonitor.consecutiveFailures >= cfg.maxConsecutiveFailures) return true;
+    return false;
+}
+
+/**
  * Send message with retries
  * Now includes automatic silent reconnection attempt on session closed errors
  */
@@ -690,11 +811,25 @@ async function sendMessageWithRetries(phoneNumber, message, mediaPath = null, ma
     const logPrefix = `Send Message (${phoneNumber.toString().substring(0, 10)}...)`;
     let lastError;
     let sessionClosed = false;
+    let rateLimited = false;
     let reconnectAttempted = false;
+
+    // Scale the media timeout by file size (see MEDIA_TIMEOUT_* notes). Text keeps the caller's timeout.
+    let effectiveInitialTimeout = initialTimeout;
+    if (mediaPath) {
+        try {
+            const sizeBytes = fs.statSync(mediaPath).size;
+            const sizeBasedMs = MEDIA_TIMEOUT_BASE_MS + Math.ceil(sizeBytes / MEDIA_UPLOAD_BYTES_PER_MS);
+            effectiveInitialTimeout = Math.min(MEDIA_TIMEOUT_MAX_MS, Math.max(initialTimeout, sizeBasedMs));
+            logger?.info(`${logPrefix}: Media timeout scaled to ${effectiveInitialTimeout}ms for ${Math.round(sizeBytes / 1024)}KB file`);
+        } catch (statErr) {
+            logger?.warn(`${logPrefix}: Could not stat media for timeout scaling: ${statErr.message}`);
+        }
+    }
 
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
         try {
-            const timeout = Math.floor(initialTimeout * (1 + (attempt - 1) * 0.5));
+            const timeout = Math.floor(effectiveInitialTimeout * (1 + (attempt - 1) * 0.5));
             logger?.info(`${logPrefix}: Intento ${attempt}/${maxRetries} con timeout de ${timeout}ms`);
 
             // Before first attempt, verify connection is ready
@@ -725,7 +860,11 @@ async function sendMessageWithRetries(phoneNumber, message, mediaPath = null, ma
             await Promise.race([
                 sendPromise,
                 new Promise((_, reject) =>
-                    setTimeout(() => reject(new Error(`Message send timeout after ${timeout}ms`)), timeout)
+                    setTimeout(() => {
+                        const timeoutError = new Error(`Message send timeout after ${timeout}ms`);
+                        timeoutError.isTimeout = true;
+                        reject(timeoutError);
+                    }, timeout)
                 )
             ]);
 
@@ -771,6 +910,23 @@ async function sendMessageWithRetries(phoneNumber, message, mediaPath = null, ma
                 break;
             }
 
+            // Detect WhatsApp rate-limiting: retrying within seconds would worsen ban risk.
+            // Stop here and let the campaign loop apply a proper cooldown / auto-pause.
+            if (isRateLimitError(error)) {
+                rateLimited = true;
+                logger?.error(`${logPrefix}: RATE LIMIT DETECTED - stopping retries to protect the account`);
+                break;
+            }
+
+            // Media that times out is NOT retried: the upload may already have completed on
+            // WhatsApp's side, so retrying would deliver the same file again. Fail clearly instead.
+            if (error.isTimeout && mediaPath) {
+                logger?.error(`${logPrefix}: Media send timed out; NOT retrying to avoid duplicate delivery`);
+                const mediaTimeoutError = new Error(`MEDIA_TIMEOUT: ${error.message}`);
+                mediaTimeoutError.mediaTimeout = true;
+                throw mediaTimeoutError;
+            }
+
             // Exponential backoff
             if (attempt < maxRetries) {
                 const delayTime = 2000 * Math.pow(2, attempt - 1);
@@ -782,7 +938,10 @@ async function sendMessageWithRetries(phoneNumber, message, mediaPath = null, ma
 
     // Create appropriate error message
     let errorMsg;
-    if (sessionClosed) {
+    if (rateLimited) {
+        errorMsg = `RATE_LIMITED: ${lastError.message}`;
+        logger?.error(`${logPrefix}: Failed due to WhatsApp rate limiting - cooldown required`);
+    } else if (sessionClosed) {
         errorMsg = `SESSION_CLOSED: ${lastError.message}`;
         logger?.error(`${logPrefix}: Failed due to session closed - Reconnection required`);
     } else {
@@ -793,6 +952,7 @@ async function sendMessageWithRetries(phoneNumber, message, mediaPath = null, ma
 
     const finalError = new Error(errorMsg);
     finalError.sessionClosed = sessionClosed;
+    finalError.rateLimited = rateLimited;
     throw finalError;
 }
 
@@ -891,6 +1051,9 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
     }
     campaignAbortController = new AbortController();
 
+    // Start each send loop with a clean ban-risk monitor (throttling/auto-pause counters)
+    resetRiskMonitor();
+
     // Initialize state for new campaign
     if (!campaignId) {
         campaignState.id = `campaign-${Date.now()}`;
@@ -921,6 +1084,31 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
 
     console.log(`whatsapp-logic: startSending initiated for campaign ${campaignState.id}.`);
     console.log(`whatsapp-logic: Current config:`, JSON.stringify(campaignState.config, null, 2));
+
+    // Pre-flight: validate media size against WhatsApp's limits BEFORE sending to anyone, so a
+    // too-large file fails once with a clear message instead of failing (and burning time) per contact.
+    if (campaignState.config.messageType == 2 && campaignState.config.mediaPath) {
+        try {
+            const mp = campaignState.config.mediaPath;
+            if (fs.existsSync(mp)) {
+                const sizeBytes = fs.statSync(mp).size;
+                const ext = path.extname(mp).toLowerCase();
+                const limit = NON_DOCUMENT_EXTENSIONS.includes(ext) ? MEDIA_MAX_BYTES : DOCUMENT_MAX_BYTES;
+                if (sizeBytes > limit) {
+                    const sizeMB = (sizeBytes / (1024 * 1024)).toFixed(1);
+                    const limitMB = Math.round(limit / (1024 * 1024));
+                    logger?.error(`Campaign Start: Media too large (${sizeMB}MB > ${limitMB}MB), aborting before send`);
+                    if (logCallback) logCallback(`⛔ El archivo multimedia (${sizeMB} MB) supera el límite de WhatsApp (~${limitMB} MB). Usa un archivo más pequeño y vuelve a iniciar la campaña.`);
+                    campaignState.status = 'stopped';
+                    setCountdownState('idle');
+                    notifyProgress();
+                    return;
+                }
+            }
+        } catch (sizeErr) {
+            logger?.warn(`Campaign Start: Could not validate media size: ${sizeErr.message}`);
+        }
+    }
 
     // Wait for client to be ready
     console.log("whatsapp-logic: Waiting for client to be ready...");
@@ -1011,7 +1199,8 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
             // Get current config values
             const {
                 message, mediaPath, messageType, pausaCada,
-                pausaMinima, pausaMaxima, sendDelay, maxRetries, timeout, countryCode
+                pausaMinima, pausaMaxima, sendDelay, maxRetries, timeout, countryCode,
+                validateNumbers
             } = campaignState.config;
 
             const dato = campaignState.contacts[i];
@@ -1022,6 +1211,35 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
             console.log(`whatsapp-logic: DEBUG - Mensaje original:`, message);
 
             if (numero && numero.toString().length > 6) {
+                // Validate the number is registered on WhatsApp before sending (anti-ban).
+                // Sending to non-existent numbers is a strong ban signal. Enabled by default;
+                // set config.validateNumbers === false to disable. Fails open on check errors
+                // so a transient connectivity problem never drops a valid contact.
+                if (validateNumbers !== false && adapter && typeof adapter.checkNumberRegistered === 'function') {
+                    const { exists, checked } = await adapter.checkNumberRegistered(numero, countryCode);
+                    if (checked && !exists) {
+                        logger?.info(`Number Validation: ${numero} is not registered on WhatsApp (index ${i}), skipping`);
+                        if (logCallback) logCallback(`[${i + 1}] - ⚠️ El número ${numero} no está en WhatsApp, omitido`);
+                        campaignState.config.currentIndex = i + 1;
+                        notifyProgress();
+                        // Brief, abort-aware spacing before the next onWhatsApp lookup (skipped on the
+                        // last contact). Uses controlledDelay so stop/pause/clear are honored immediately,
+                        // exactly like the inter-message send delays.
+                        const isLastContact = (i === campaignState.totalContacts - 1);
+                        if (!isLastContact) {
+                            const skipDelayCompleted = await controlledDelay(tiempoAleatorio(800, 2000), 'send', currentCampaignId);
+                            if (!skipDelayCompleted) {
+                                console.log(`whatsapp-logic: Skip-spacing delay aborted for campaign ${currentCampaignId}. Exiting loop.`);
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    if (!checked) {
+                        logger?.warn(`Number Validation: Could not verify ${numero} (index ${i}), proceeding with send (fail-open)`);
+                    }
+                }
+
                 try {
                     const sendStartTime = Date.now();
 
@@ -1038,16 +1256,56 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
                         await sendMessageWithRetries(numero, processedMessage, mediaPath, maxRetries, timeout, countryCode);
                     }
 
+                    // The campaign may have been cleared/replaced during the send await; bail before
+                    // mutating stale/new state (prevents NaN currentIndex and cross-campaign corruption).
+                    if (campaignState.id !== currentCampaignId) {
+                        console.log(`whatsapp-logic: Campaign changed during send (${currentCampaignId} -> ${campaignState.id}). Exiting loop.`);
+                        break;
+                    }
+
                     logger?.info(`Message Send: Successfully sent message to ${numero} in ${Date.now() - sendStartTime}ms`);
 
-                    logCallback(`[${i + 1}] - Mensaje a contacto ${numero} enviado`);
+                    if (logCallback) logCallback(`[${i + 1}] - Mensaje a contacto ${numero} enviado`);
                     campaignState.sentCount++;
                     campaignState.config.currentIndex++;
+                    recordSendSuccess();
                     notifyProgress();
 
                 } catch (sendError) {
                     logger?.error(`Message Send: Failed to send message to ${numero}: ${sendError.message}`);
                     console.error(`whatsapp-logic: Failed to send message to ${numero}:`, sendError.message);
+
+                    // Handle WhatsApp rate-limiting (anti-ban): cool down, and auto-pause if sustained
+                    if (sendError.rateLimited || isRateLimitError(sendError)) {
+                        recordSendFailure(true);
+                        logger?.warn(`Message Send: RATE LIMIT detected (consecutive: ${riskMonitor.consecutiveRateLimits})`);
+
+                        if (shouldAutoPauseForRisk()) {
+                            logger?.error(`Message Send: Auto-pausing campaign - sustained WhatsApp rate limiting`);
+                            if (logCallback) {
+                                logCallback(`⛔ WhatsApp está limitando la cuenta de forma sostenida. La campaña se pausó automáticamente para proteger la cuenta. Reanúdala más tarde.`);
+                            }
+                            campaignState.status = 'paused';
+                            notifyProgress();
+                            break;
+                        }
+
+                        const cooldownMs = getRateLimitCooldownMs();
+                        if (logCallback) {
+                            logCallback(`⏳ Límite de WhatsApp detectado. Enfriando ${formatearTiempo(cooldownMs)} antes de reintentar el contacto ${numero}...`);
+                        }
+                        const cooled = await controlledDelay(cooldownMs, 'pause', currentCampaignId);
+                        if (!cooled) {
+                            console.log(`whatsapp-logic: Rate-limit cooldown aborted for campaign ${currentCampaignId}. Exiting loop.`);
+                            break;
+                        }
+                        if (campaignState.status !== 'stopping') {
+                            setCountdownState('sending');
+                        }
+                        // Retry the same contact after the cooldown
+                        i--;
+                        continue;
+                    }
 
                     // Handle session closed error
                     if (sendError.sessionClosed || isSessionClosedError(sendError)) {
@@ -1062,6 +1320,24 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
                         notifyProgress();
                         break;
                     }
+
+                    // Media (e.g. video) is intentionally not retried after a timeout in
+                    // sendMessageWithRetries (the upload may have completed). Surface it clearly.
+                    if (sendError.mediaTimeout) {
+                        if (logCallback) logCallback(`[${i + 1}] - ⚠️ El multimedia a ${numero} tardó demasiado; no se reintentó para evitar duplicados. Verifícalo manualmente.`);
+                    }
+
+                    // Other send failure - track for adaptive throttling and auto-pause on a streak
+                    recordSendFailure(false);
+                    if (shouldAutoPauseForRisk()) {
+                        logger?.error(`Message Send: Auto-pausing campaign - too many consecutive failures`);
+                        if (logCallback) {
+                            logCallback(`⛔ Demasiados envíos fallidos consecutivos. La campaña se pausó automáticamente. Revisa la conexión y reanúdala.`);
+                        }
+                        campaignState.status = 'paused';
+                        notifyProgress();
+                        break;
+                    }
                 }
 
                 // Handle scheduled pause
@@ -1070,7 +1346,7 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
                     const tiempoPausa = tiempoAleatorio(pausaMinima * 60000, pausaMaxima * 60000);
                     const tiempoFormateado = formatearTiempo(tiempoPausa);
                     const pauseMessage = `- 🔔 PAUSA AUTOMÁTICA: ${tiempoFormateado} | Enviados: ${campaignState.sentCount}`;
-                    logCallback(`[${campaignState.config.currentIndex}] ${pauseMessage}`);
+                    if (logCallback) logCallback(`[${campaignState.config.currentIndex}] ${pauseMessage}`);
                     const adjustedPauseTime = Math.max(2000, tiempoPausa - 2000);
                     const delayCompleted = await controlledDelay(adjustedPauseTime, 'pause', currentCampaignId);
 
@@ -1084,7 +1360,12 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
                         setCountdownState('sending');
                     }
                 } else if (!isLastMessage) {
-                    const delayCompleted = await controlledDelay(sendDelay * 1000, 'send', currentCampaignId);
+                    // Apply adaptive throttling: extend the gap when recent errors raise ban risk
+                    const throttleExtra = getThrottleExtraMs();
+                    if (throttleExtra > 0) {
+                        logger?.info(`Throttle: Adding ${throttleExtra}ms extra delay (level ${riskMonitor.throttleLevel}) due to recent errors`);
+                    }
+                    const delayCompleted = await controlledDelay(sendDelay * 1000 + throttleExtra, 'send', currentCampaignId);
 
                     // Check if the delay was aborted (campaign changed or stopped)
                     if (!delayCompleted) {
@@ -1101,8 +1382,9 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
             }
         }
 
-        // Campaign finished
-        if (campaignState.status !== 'stopping' && campaignState.status !== 'paused') {
+        // Campaign finished — only finalize if this loop still owns the active campaign
+        // (a clear/replace during the loop must not be flipped to 'finished').
+        if (campaignState.id === currentCampaignId && campaignState.status !== 'stopping' && campaignState.status !== 'paused') {
             campaignState.status = 'finished';
             if (logCallback) logCallback(`whatsapp-logic: Campaign finished successfully. Total messages sent: ${campaignState.sentCount}`);
 
@@ -1130,7 +1412,7 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
         if (logCallback) logCallback(`whatsapp-logic: CRITICAL ERROR during sending: ${error.message}`);
         campaignState.status = 'stopped';
     } finally {
-        if (campaignState.status !== 'paused') {
+        if (campaignState.id === currentCampaignId && campaignState.status !== 'paused') {
             campaignState.status = campaignState.status === 'stopping' ? 'stopped' : 'finished';
         }
         console.log(`whatsapp-logic: Sending process has finished with status: ${campaignState.status}.`);
@@ -1176,10 +1458,18 @@ function resumeSending(campaignId) {
         setCountdownState('sending');
 
         if (campaignState.resumePromiseResolver) {
+            // The paused loop is still alive. pauseSending() aborted + nulled the controller,
+            // so recreate it before resuming; otherwise the next controlledDelay sees a null/aborted
+            // controller, returns immediately, and the loop terminates prematurely with unsent contacts.
+            if (!campaignAbortController || campaignAbortController.signal.aborted) {
+                campaignAbortController = new AbortController();
+            }
             campaignState.resumePromiseResolver();
             campaignState.resumePromiseResolver = null;
         } else {
-            // No active sending loop - start a new one
+            // No active sending loop - start a new one (startSending creates its own AbortController).
+            // Fire-and-forget, so attach a .catch to avoid an unhandled promise rejection if it throws
+            // (e.g. client not ready, Excel read failure).
             console.log("whatsapp-logic: No active sending loop found. Starting a new one from the persisted state.");
             startSending(
                 campaignState.config,
@@ -1188,7 +1478,10 @@ function resumeSending(campaignId) {
                 campaignState.config.currentIndex,
                 campaignState.id,
                 campaignState.countdownCallback
-            );
+            ).catch((err) => {
+                logger?.error(`resumeSending: fallback startSending failed: ${err.message}`);
+                console.error('whatsapp-logic: resumeSending fallback startSending failed:', err.message);
+            });
         }
 
         notifyProgress();
@@ -1250,6 +1543,9 @@ function clearCampaign() {
         campaignState.resumePromiseResolver();
         campaignState.resumePromiseResolver = null;
     }
+
+    // Clear ban-risk monitor counters
+    resetRiskMonitor();
 
     // Deep copy to ensure all nested objects are reset properly
     campaignState = {

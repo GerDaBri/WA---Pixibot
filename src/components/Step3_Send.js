@@ -366,13 +366,21 @@ function Step3_Send({ onBack, onNext, electronAPI, campaign, qrCodeData, session
     }, [electronAPI, sessionStatus]);
 
     const handleLogout = async () => {
-        if (electronAPI) {
-            setIsLoggingOut(true);
+        if (!electronAPI) return;
+        setIsLoggingOut(true);
+        try {
             const result = await electronAPI.logout();
-            if (!result.success) {
-                setIsLoggingOut(false);
-                alert(`Error al cerrar sesión: ${result.error || 'Error desconocido'}`);
+            if (!result || !result.success) {
+                alert(`Error al cerrar sesión: ${(result && result.error) || 'Error desconocido'}`);
             }
+        } catch (error) {
+            console.error('Step3_Send: logout failed:', error);
+            alert(`Error al cerrar sesión: ${error?.message || 'Error desconocido'}`);
+        } finally {
+            // Always clear the spinner. Previously it only reset when sessionStatus returned
+            // to 'ready', but logout drops the status to 'initializing', leaving the button
+            // stuck on "Cerrando Sesión..." indefinitely.
+            setIsLoggingOut(false);
         }
     };
 

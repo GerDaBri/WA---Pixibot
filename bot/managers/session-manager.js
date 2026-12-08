@@ -27,6 +27,7 @@ class SessionManager {
         this.logger = createLogger('SessionManager', { sessionPath });
         this._pendingCleanup = null;
         this._isValidated = null;
+        this._backgroundDeletionTimers = new Set();
     }
 
     /**
@@ -270,7 +271,8 @@ class SessionManager {
      * Programa eliminación en background
      */
     _scheduleBackgroundDeletion(pathToDelete) {
-        setTimeout(async () => {
+        const timer = setTimeout(async () => {
+            this._backgroundDeletionTimers.delete(timer);
             try {
                 if (fs.existsSync(pathToDelete)) {
                     fs.rmSync(pathToDelete, { recursive: true, force: true });
@@ -280,6 +282,20 @@ class SessionManager {
                 this.logger.warn(`Background deletion failed: ${pathToDelete}`, { error: error.message });
             }
         }, 5000);
+        // Track the timer so it can be cancelled, and don't let it keep the process alive on quit.
+        // Any directory left behind is reclaimed by processMarkedForDeletion on the next startup.
+        this._backgroundDeletionTimers.add(timer);
+        if (typeof timer.unref === 'function') timer.unref();
+    }
+
+    /**
+     * Cancela cualquier eliminación en background pendiente (llamar al cerrar)
+     */
+    cancelPendingDeletions() {
+        for (const timer of this._backgroundDeletionTimers) {
+            clearTimeout(timer);
+        }
+        this._backgroundDeletionTimers.clear();
     }
 
     /**

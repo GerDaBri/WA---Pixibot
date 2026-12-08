@@ -371,11 +371,12 @@ if (!gotTheLock) {
 
         // --- Robust Campaign Resumption on Startup ---
         const storedCampaign = store.get('campaign');
-        if (storedCampaign && (storedCampaign.status === 'running' || storedCampaign.status === 'paused' || storedCampaign.status === 'stopped')) {
-            if (storedCampaign.config && typeof storedCampaign.config.pausaCada !== 'undefined') {
+        if (storedCampaign && (storedCampaign.status === 'running' || storedCampaign.status === 'paused')) {
+            const cfg = storedCampaign.config;
+            if (cfg && typeof cfg.pausaCada !== 'undefined' && typeof cfg.excelPath === 'string' && cfg.excelPath.length > 0) {
                 logToRenderer('info', 'main.js: Detected a valid persisted campaign on startup.', storedCampaign);
                 whatsappLogic.restartSendingFromState(storedCampaign, (progress) => {
-                    store.set('campaign', progress);
+                    if (progress && progress.id) store.set('campaign', progress);
                     if (mainWindow) {
                         mainWindow.webContents.send('campaign-update', progress);
                     }
@@ -393,11 +394,22 @@ if (!gotTheLock) {
                 logToRenderer('info', 'main.js: Detected corrupt or incomplete campaign state. Clearing state.');
                 store.set('campaign', null);
             }
+        } else if (storedCampaign && (storedCampaign.status === 'stopped' || storedCampaign.status === 'finished')) {
+            // A campaign the user explicitly stopped (or that already finished) must NOT be
+            // auto-resumed — that would re-send messages. Clear the persisted state instead.
+            logToRenderer('info', `main.js: Persisted campaign was '${storedCampaign.status}'; not resuming, clearing state.`);
+            store.set('campaign', null);
         }
 
         protocol.handle('app', (request) => {
             const urlPath = request.url.slice('app://'.length);
             const filePath = path.join(IMAGE_DIR, decodeURIComponent(urlPath));
+            // Contain to IMAGE_DIR: reject path traversal (e.g. %2e%2e%2f) that escapes the dir.
+            const relative = path.relative(IMAGE_DIR, filePath);
+            if (relative.startsWith('..') || path.isAbsolute(relative)) {
+                console.error('main.js: Blocked app:// path traversal attempt:', urlPath);
+                return new Response('Not found', { status: 404 });
+            }
             return net.fetch(pathToFileURL(filePath).toString());
         });
     });
@@ -581,7 +593,7 @@ if (!gotTheLock) {
             preventSystemSleep('Campaign started');
 
             whatsappLogic.startSending(config, (progress) => {
-                store.set('campaign', progress);
+                if (progress && progress.id) store.set('campaign', progress);
                 if (mainWindow) {
                     mainWindow.webContents.send('campaign-update', progress);
                 }
@@ -740,6 +752,13 @@ if (!gotTheLock) {
     // Login user with server
     ipcMain.handle('login-user', async (event, email, password) => {
         try {
+            // Validate inputs before building the request (defense-in-depth against a
+            // compromised renderer and oversized payloads).
+            if (typeof email !== 'string' || typeof password !== 'string' ||
+                email.length === 0 || email.length > 320 ||
+                password.length === 0 || password.length > 1024) {
+                return { success: false, error: 'Credenciales inválidas' };
+            }
             const http = require('http');
             const https = require('https');
             const serverUrl = config.serverUrl;
@@ -1360,6 +1379,16 @@ if (!gotTheLock) {
 
     ipcMain.handle('read-file-content', async (event, filePath) => {
         try {
+            // Defense-in-depth: this handler is only used to read user-selected Excel files.
+            // Validate the input and restrict to spreadsheet extensions so a compromised
+            // renderer cannot use it to read arbitrary files off disk.
+            if (typeof filePath !== 'string' || filePath.length === 0) {
+                throw new Error('Invalid file path');
+            }
+            const ext = path.extname(filePath).toLowerCase();
+            if (ext !== '.xlsx' && ext !== '.xls') {
+                throw new Error(`Disallowed file type: ${ext}`);
+            }
             const fileContent = await fs.readFile(filePath);
             logToRenderer(`main.js: Read file ${filePath}, size: ${fileContent.length} bytes.`);
             return fileContent.buffer;
