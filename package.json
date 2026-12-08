@@ -47,7 +47,13 @@
       "assets/**/*",
       "package.json",
       "node_modules/**/*",
-      "dist/**/*"
+      "dist/**/*",
+      "!dist/*.exe",
+      "!dist/*.blockmap",
+      "!dist/*.yml",
+      "!dist/*.yaml",
+      "!dist/win-unpacked/**",
+      "!dist/builder-*"
     ],
     "directories": {
       "buildResources": "assets"
