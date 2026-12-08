@@ -31,9 +31,9 @@ const EMAIL_DOMAIN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}$/;
 // número lo tapa la regla de dígitos.
 const WHATSAPP_DOMAINS = new Set(['s.whatsapp.net', 'c.us', 'g.us', 'lid', 'broadcast', 'newsletter']);
 
-// Corrida de dígitos con separadores entre medio: espacio (cualquiera), tab, . ( ) / +
-// y cualquier guion. Empieza y termina en dígito.
-const DIGIT_RUN = /\p{Nd}(?:[\p{Nd}\p{Zs}\p{Pd}\t.()/+]*\p{Nd})?/gu;
+// Corrida de dígitos con separadores entre medio: espacio (cualquiera), tab, . , _ ( ) / +,
+// cualquier guion y los caracteres de formato invisibles. Empieza y termina en dígito.
+const DIGIT_RUN = /\p{Nd}(?:[\p{Nd}\p{Zs}\p{Pd}\p{Cf}\t.,_()/+]*\p{Nd})?/gu;
 const DIGIT = /\p{Nd}/gu;
 
 // Lo que tiene muchos dígitos y no es dato personal: fechas ISO con su hora y los
@@ -111,7 +111,8 @@ function redactPhones(text) {
 
 /**
  * Devuelve el texto con teléfonos, JIDs, emails, tokens y la carpeta de usuario
- * tapados. Aplicarlo dos veces da lo mismo que una.
+ * tapados. Decodifica un solo nivel de escapes %XX: lo doblemente escapado se
+ * termina de tapar al volver a aplicarlo, como hace el diagnóstico sobre el log.
  * @param {string} text
  * @returns {string}
  */

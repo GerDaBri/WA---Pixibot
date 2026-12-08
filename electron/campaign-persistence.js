@@ -99,7 +99,13 @@ function createCampaignPersistence({ campaignStore, failedStore, journal = null,
         // La lista solo crece dentro de una campaña: id y largo alcanzan para saber si cambió.
         const key = listKey(campaign.id, items);
         if (key === lastSavedListKey) return false;
-        failedStore.set(FAILED_LIST_KEY, { campaignId: campaign.id, items });
+        try {
+            failedStore.set(FAILED_LIST_KEY, { campaignId: campaign.id, items });
+        } catch (error) {
+            // Un disco lleno no puede cortar el envío: el anexo sigue como respaldo.
+            onError(error);
+            return false;
+        }
         lastSavedListKey = key;
         persistedCampaignId = campaign.id;
         persistedCount = items.length;
@@ -116,7 +122,8 @@ function createCampaignPersistence({ campaignStore, failedStore, journal = null,
             persistedCount = 0;
         }
         if (items.length <= persistedCount) return;
-        const lines = items.slice(persistedCount)
+        // El salto inicial separa lo nuevo de una línea que quedó a medias en un corte anterior.
+        const lines = '\n' + items.slice(persistedCount)
             .map(item => JSON.stringify({ c: campaign.id, i: item.index, n: item.numero, m: item.motivo }))
             .join('\n') + '\n';
         try {

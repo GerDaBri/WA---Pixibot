@@ -236,6 +236,37 @@ test('anexo: una línea cortada a medias no rompe la lectura y la lista de otra 
     assert.deepEqual(stored.failedContacts.map(f => f.index), [1, 4]);
 });
 
+test('anexo: tras una línea cortada, lo que se anota después de reabrir no se pierde', () => {
+    const campaignStore = countingStore();
+    const failedStore = countingStore();
+    const journal = memoryJournal();
+    const items = [{ index: 1, numero: numberFor(1), motivo: 'x' }];
+    createCampaignPersistence({ campaignStore, failedStore, journal })
+        .onProgress({ id: 'campaign-1', status: 'running', failedCount: 1, failedContacts: items });
+    journal.text += '{"c":"campaign-1","i":9,"n":"5049';
+    const reopened = createCampaignPersistence({ campaignStore, failedStore, journal });
+    const restored = reopened.loadStored();
+    const next = [...restored.failedContacts, { index: 12, numero: numberFor(12), motivo: 'y' }];
+    reopened.onProgress({ id: 'campaign-1', status: 'running', failedCount: 2, failedContacts: next });
+    const again = createCampaignPersistence({ campaignStore, failedStore, journal }).loadStored();
+    assert.deepEqual(again.failedContacts.map(f => f.index), [1, 12]);
+});
+
+test('disco lleno al guardar la lista: no corta el aviso y el anexo la conserva', () => {
+    const campaignStore = countingStore();
+    const failingStore = { get: () => undefined, set: () => { throw new Error('ENOSPC'); }, delete: () => {} };
+    const journal = memoryJournal();
+    const errors = [];
+    const persistence = createCampaignPersistence({ campaignStore, failedStore: failingStore, journal, onError: (e) => errors.push(e.message) });
+    const items = [{ index: 2, numero: numberFor(2), motivo: 'x' }];
+    persistence.onProgress({ id: 'campaign-1', status: 'running', failedCount: 1, failedContacts: items });
+    assert.doesNotThrow(() => persistence.onProgress({ id: 'campaign-1', status: 'paused', failedCount: 1, failedContacts: items }));
+    assert.doesNotThrow(() => persistence.saveFull({ id: 'campaign-1', status: 'paused', failedCount: 1, failedContacts: items }));
+    assert.ok(errors.includes('ENOSPC'));
+    const stored = createCampaignPersistence({ campaignStore, failedStore: failingStore, journal }).loadStored();
+    assert.deepEqual(stored.failedContacts.map(f => f.index), [2]);
+});
+
 test('anexo: 20.000 no entregados escriben bytes en proporción a la lista, no a su cuadrado', () => {
     const campaignStore = countingStore();
     const failedStore = countingStore();

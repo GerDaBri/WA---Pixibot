@@ -79,7 +79,7 @@ function splitEven(total, size) {
     return out;
 }
 
-const SEPARATORS = [' ', '-', '.', '/', '  ', ' - ', '\u00a0', '\u2009', '\u2013', '\u2011', '%20'];
+const SEPARATORS = [' ', '-', '.', '/', '  ', ' - ', '\u00a0', '\u2009', '\u2013', '\u2011', '%20', ',', '_', String.fromCodePoint(0x200b)];
 
 const DIGIT_SETS = {
     ascii: (d) => d,
