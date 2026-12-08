@@ -23,19 +23,15 @@ const RETRY_MAX_MS = 60 * 60 * 1000;
 const AFTER_SUCCESS_GAP_MS = 61 * 1000; // el servidor admite un pedido por minuto y dispositivo
 const MAX_PERIOD_AGE_S = 29 * 86400; // el servidor rechaza períodos de más de 30 días
 
+const MAX_RETRY_AFTER_S = 86400; // el tope diario del servidor puede pedir esperar hasta el día siguiente
+
 const { normalizeAppVersion } = require('./app-identity');
+const { LAST_EVENT_TYPES } = require('../bot/utils/send-errors');
 
 const CAMPAIGN_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const ERROR_KEY_PATTERN = /^[a-z0-9_-]{1,40}$/;
 
-const EVENT_TYPES = Object.freeze([
-    'paused_restriction',
-    'paused_failures',
-    'paused_rate_limit',
-    'paused_user',
-    'finished',
-    'stopped'
-]);
+const EVENT_TYPES = LAST_EVENT_TYPES;
 
 const STORE_KEYS = Object.freeze({
     queue: 'queue',
@@ -120,8 +116,22 @@ function buildReport({ campaign, previous, event, brand, appVersion, nowS }) {
     };
 }
 
+/** Los resúmenes que el servidor no guardó, con su motivo (200 con «rejected»). */
+function rejectedOf(body) {
+    if (!body || !Array.isArray(body.rejected)) return [];
+    return body.rejected
+        .filter(item => item && Number.isInteger(item.index))
+        .slice(0, MAX_QUEUE)
+        .map(item => ({ index: item.index, error: typeof item.error === 'string' ? item.error.slice(0, 80) : 'sin detalle' }));
+}
+
+function describeRejected(rejected) {
+    return rejected.slice(0, 5).map(item => `#${item.index} ${item.error}`).join('; ') + (rejected.length > 5 ? '; …' : '');
+}
+
 /**
- * Decide qué hacer con un lote según la respuesta del servidor.
+ * Decide qué hacer con un lote según la respuesta del servidor. Con 200 el lote
+ * entero sale de la cola: lo rechazado no se arregla reintentándolo.
  * @returns {{ action: 'done'|'discard'|'retry', delayMs?: number, reason?: string }}
  */
 function decideOnResponse(result, retryDelayMs) {
@@ -129,10 +139,10 @@ function decideOnResponse(result, retryDelayMs) {
         return { action: 'retry', delayMs: retryDelayMs, reason: 'sin conexión' };
     }
     const { status, body } = result;
-    if (status === 200) return { action: 'done' };
+    if (status === 200) return { action: 'done', saved: body?.saved, rejected: rejectedOf(body) };
     if (status === 429) {
         const seconds = Number.isFinite(body?.retry_after) ? body.retry_after : Number(result.retryAfterHeader);
-        const delayMs = Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, 3600) * 1000 : AFTER_SUCCESS_GAP_MS;
+        const delayMs = Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, MAX_RETRY_AFTER_S) * 1000 : AFTER_SUCCESS_GAP_MS;
         return { action: 'retry', delayMs, reason: 'el servidor pidió esperar', keepBackoff: true };
     }
     if (status === 401 || status === 403) return { action: 'discard', reason: `sin autorización (${status})` };
@@ -252,11 +262,13 @@ function createReportSender(options) {
     function ensureBaseline(campaign) {
         const snapshot = readSnapshot();
         if (snapshot && snapshot.campaignId === campaign.id) return snapshot;
-        // Campaña nueva para el registro: el período empieza ahora y desde cero.
+        // Campaña que el registro no conocía: el período empieza ahora y desde sus
+        // cifras actuales. Una campaña nueva está en cero; una restaurada de una versión
+        // anterior no debe contar lo histórico como enviado en este período.
         const fresh = {
             campaignId: campaign.id,
             at: Math.floor(now() / 1000),
-            counters: emptyCounters(),
+            counters: countersOf(campaign),
             lastEventKey: null
         };
         writeSnapshot(fresh);
@@ -333,7 +345,9 @@ function createReportSender(options) {
             store.set(STORE_KEYS.queue, readQueue().filter(item => !sentIds.has(item.qid)));
             store.set(STORE_KEYS.retryDelayMs, RETRY_BASE_MS);
             store.set(STORE_KEYS.nextAttemptAt, now() + AFTER_SUCCESS_GAP_MS);
-            if (decision.action === 'done') {
+            if (decision.action === 'done' && decision.rejected.length > 0) {
+                log.warn(`send-reports: el servidor guardó ${Number.isInteger(decision.saved) ? decision.saved : batch.length - decision.rejected.length} de ${batch.length} resúmenes y rechazó ${decision.rejected.length}: ${describeRejected(decision.rejected)}`);
+            } else if (decision.action === 'done') {
                 log.info(`send-reports: ${batch.length} resúmenes enviados`);
             } else {
                 log.warn(`send-reports: se descartaron ${batch.length} resúmenes, ${decision.reason}`);

@@ -597,6 +597,7 @@ async function initializeClient(dataPath, onQrCode, onClientReady, onDisconnecte
                 logger?.info(`${logPrefix}: Pausing campaign due to disconnection`);
                 console.log(`[${timestamp}] whatsapp-logic: Pausing campaign due to disconnection`);
                 campaignState.status = 'paused';
+                setLastEvent('paused_session');
                 notifyProgress();
             }
 
@@ -837,11 +838,21 @@ function applyRestrictionAfterSuccess() {
     return decision;
 }
 
+/** Pausa por riesgo. Si el usuario ya pidió detener, gana la detención. */
 function autoPauseCampaign(eventType) {
+    if (isStopRequested()) {
+        notifyProgress();
+        return false;
+    }
     campaignState.stats.autoPauses++;
     setLastEvent(eventType);
     campaignState.status = 'paused';
     notifyProgress();
+    return true;
+}
+
+function isStopRequested() {
+    return campaignState.status === 'stopping' || campaignState.status === 'stopped';
 }
 
 /**
@@ -1400,7 +1411,10 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
                             logCallback(`La campaña se pausará automáticamente. Por favor, reconecte WhatsApp.`);
                         }
 
-                        campaignState.status = 'paused';
+                        if (!isStopRequested()) {
+                            campaignState.status = 'paused';
+                            setLastEvent('paused_session');
+                        }
                         notifyProgress();
                         break;
                     }
@@ -1681,6 +1695,7 @@ function getCampaignStatus() {
         config: campaignState.config,
         failedCount: campaignState.failedCount,
         skippedCount: campaignState.skippedCount,
+        untrackedCount: campaignState.untrackedCount,
         failedContacts: campaignState.failedContacts,
         stats: campaignState.stats,
         lastEvent: campaignState.lastEvent,

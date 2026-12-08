@@ -92,6 +92,34 @@ test('al rotar no quedan más de 3 archivos y app.log es el más reciente', asyn
     for (let i = 1; i < numbers.length; i++) assert.ok(numbers[i] > numbers[i - 1], 'orden cronológico');
 });
 
+test('clase: app.log se escribe con números, emails, tokens y carpeta de usuario ya tapados', async () => {
+    const dir = path.join(tmpRoot, 'tapado');
+    fs.mkdirSync(dir);
+    const phones = ['50499998888', '99998888', '13055550123', '1234567890123456'];
+    const forms = [
+        (p) => `Message Send: Attempting to send message to ${p}`,
+        (p) => `Failed to send message to ${p}@s.whatsapp.net: bad-request`,
+        (p) => `Contacto ${p.slice(0, 3)} ${p.slice(3, 7)}-${p.slice(7)}`,
+        (p) => `Contacto (${p.slice(0, 3)}) ${p.slice(3, 7)}.${p.slice(7)}`,
+        (p) => `Supervisores: ["${p}"]`,
+        (p) => `jid ${p}:12@lid`,
+        (p) => `numero ${Array.from(p).join(' ')}`
+    ];
+    const logger = winston.createLogger({ level: 'info', format: lineFormat(), transports: [createAppLogFileTransport(dir)] });
+    for (const phone of phones) for (const form of forms) logger.info(form(phone));
+    logger.info('Login ok for ap.alvarez@gmail.com desde C:\\Users\\gbfe\\AppData\\Roaming\\pixibot');
+    logger.warn('Objeto', { numero: '50477776666' });
+    await closeLogger(logger);
+
+    const content = fs.readFileSync(path.join(dir, 'app.log'), 'utf8');
+    const digitsOnly = content.replace(/\D/g, '');
+    for (const phone of phones) assert.ok(!digitsOnly.includes(phone), `quedó ${phone} en app.log`);
+    assert.ok(!content.includes('ap.alvarez'));
+    assert.ok(!content.includes('gbfe'));
+    assert.ok(content.includes('a***@gmail.com'));
+    assert.match(content, /\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z \[INFO\]/, 'la fecha de cada línea sigue legible');
+});
+
 test('las líneas repetidas de credenciales del adaptador van a debug', () => {
     const source = fs.readFileSync(path.join(__dirname, '..', 'bot', 'adapters', 'baileys-adapter.js'), 'utf8');
     for (const text of ['Credentials saved, disk verified', 'Credentials backup created for']) {

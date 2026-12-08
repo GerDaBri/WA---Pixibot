@@ -8,6 +8,7 @@
 const winston = require('winston');
 const path = require('path');
 const fs = require('fs');
+const { redactSensitive } = require('./redact');
 
 // Niveles de log personalizados
 const LOG_LEVELS = {
@@ -42,6 +43,23 @@ const APP_LOG_MAX_BYTES = 5 * 1024 * 1024;
 const APP_LOG_MAX_FILES = 3;
 const APP_LOG_LEVEL = 'info';
 
+const FORMATTED_LINE = Symbol.for('message');
+
+/**
+ * Los archivos de log viajan en el diagnóstico: los números de contacto, emails,
+ * tokens y la carpeta de usuario se escriben ya tapados. La pantalla «Registro de
+ * Actividad» no pasa por acá.
+ */
+const redactFileLine = winston.format((info) => {
+    if (typeof info[FORMATTED_LINE] === 'string') {
+        info[FORMATTED_LINE] = redactSensitive(info[FORMATTED_LINE]);
+    }
+    if (typeof info.message === 'string') {
+        info.message = redactSensitive(info.message);
+    }
+    return info;
+});
+
 /**
  * Transporte único de app.log. app.log es siempre el más reciente (tailable) y
  * las copias viejas quedan como app1.log y app2.log.
@@ -53,6 +71,7 @@ function createAppLogFileTransport(logsDir, overrides = {}) {
         maxsize: APP_LOG_MAX_BYTES,
         maxFiles: APP_LOG_MAX_FILES,
         tailable: true,
+        format: redactFileLine(),
         ...overrides
     });
 }
@@ -126,7 +145,8 @@ function initializeLogging(logsDir, config = {}) {
                 maxFiles: mergedConfig.maxFiles,
                 format: winston.format.combine(
                     winston.format.timestamp({ format: mergedConfig.timestampFormat }),
-                    structuredFormat
+                    structuredFormat,
+                    redactFileLine()
                 )
             })
         );
@@ -140,7 +160,8 @@ function initializeLogging(logsDir, config = {}) {
                 maxFiles: mergedConfig.maxFiles,
                 format: winston.format.combine(
                     winston.format.timestamp({ format: mergedConfig.timestampFormat }),
-                    structuredFormat
+                    structuredFormat,
+                    redactFileLine()
                 )
             })
         );

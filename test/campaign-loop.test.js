@@ -98,6 +98,18 @@ function createFakeAdapter(contacts) {
                 return Promise.reject(new Error(''));
             case 'hold':
                 return new Promise(resolve => pending.set(key, resolve));
+            case 'hold:ok':
+            case 'hold:bad-request':
+            case 'hold:other':
+            case 'hold:rate-limit':
+            case 'hold:session-closed': {
+                const finalOutcome = outcome.slice('hold:'.length);
+                return new Promise((resolve, reject) => pending.set(key, () => {
+                    pending.delete(key);
+                    contact.attempts.unshift(finalOutcome);
+                    respond(numero).then(resolve, reject);
+                }));
+            }
             default:
                 throw new Error(`Resultado desconocido en el guion: ${outcome}`);
         }
@@ -461,6 +473,49 @@ test('pausa del usuario y detención quedan en lastEvent', async () => {
     const stopped = logic.getCampaignStatus();
     assert.equal(stopped.status, 'stopped');
     assert.equal(stopped.lastEvent.type, 'stopped');
+});
+
+test('clase: si el usuario detiene durante un envío, la campaña termina detenida aunque ese envío dispare una pausa automática', async () => {
+    const lastIndexOf = (scripts) => scripts.length - 1;
+    const cases = [
+        ['envío que sale bien', [['hold:ok', 'ok']]],
+        ['3.er rechazo de WhatsApp (pausa por bloqueo)', [['bad-request'], ['bad-request'], ['hold:bad-request', 'bad-request']]],
+        ['10.º fallo seguido (pausa por fallos)', [...Array.from({ length: 9 }, () => ['other']), ['hold:other', 'other']]],
+        ['límite de WhatsApp sostenido (pausa por límite)', [['rate-limit', 'rate-limit', 'hold:rate-limit', 'rate-limit']]],
+        ['sesión cerrada (pausa por sesión)', [['hold:session-closed', 'session-closed']]]
+    ];
+    for (const [name, scripts] of cases) {
+        logic.clearCampaign();
+        const contacts = buildContacts([...scripts, ['ok']]);
+        const fake = createFakeAdapter(contacts);
+        logic.setAdapterForTesting(fake);
+        const progress = [];
+        const running = logic.startSending({ ...BASE_CONFIG, excelPath: writeExcel(contacts) }, (p) => progress.push(p), () => {}, 0, null, null);
+
+        const held = numberFor(lastIndexOf(scripts));
+        const deadline = Date.now() + 5000;
+        while (!fake.pending.has(held) && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 2));
+        }
+        assert.ok(fake.pending.has(held), `${name}: el envío no quedó en curso`);
+        const before = logic.getCampaignStatus();
+        assert.equal(logic.stopSending(before.id), true);
+        fake.pending.get(held)();
+        await running;
+        await waitUntilSettled();
+
+        const after = logic.getCampaignStatus();
+        assert.equal(after.status, 'stopped', `${name}: quedó «${after.status}»`);
+        assert.equal(after.lastEvent.type, 'stopped', `${name}: evento «${after.lastEvent.type}»`);
+        assert.equal(after.stats.autoPauses, before.stats.autoPauses, `${name}: no cuenta una pausa automática`);
+        assert.equal(progress[progress.length - 1].status, 'stopped', `${name}: main.js recibe «stopped» y deja suspender el equipo`);
+    }
+});
+
+test('la pausa por sesión cerrada queda como evento paused_session', async () => {
+    const { status } = await runCampaign([['session-closed', 'ok'], ['ok']], { resumeUntilDone: false });
+    assert.equal(status.status, 'paused');
+    assert.equal(status.lastEvent.type, 'paused_session');
 });
 
 test('clearCampaign y una campaña nueva reinician los contadores; editar la configuración no los pisa', async () => {

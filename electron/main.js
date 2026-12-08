@@ -11,13 +11,13 @@ const winston = require('winston');
 const config = require('./config');
 const packageInfo = require('../package.json');
 const whatsappLogic = require('../bot/whatsapp-logic');
-const { createCampaignPersistence, withoutFailedList } = require('./campaign-persistence');
+const { createCampaignPersistence, createFileJournal, withoutFailedList } = require('./campaign-persistence');
 const { createReportSender } = require('./send-reports');
 const { brandFromPackageName, normalizeAppVersion } = require('./app-identity');
 const { authHeaders, requestLicenseServer, isRenewedToken } = require('./license-server');
 const { sendDiagnostic } = require('./diagnostics');
 const { readOriginalRows, buildFailedWorkbook, workbookToBuffer, defaultExportFileName } = require('./failed-export');
-const { redactTokens, TOKEN_PLACEHOLDER } = require('./redact');
+const { redactTokens, TOKEN_PLACEHOLDER } = require('../bot/utils/redact');
 
 // FASE 8: Importar nuevo sistema de logging
 const { initializeLogging, createLogger, createAppLogFileTransport } = require('../bot/utils/logger');
@@ -192,7 +192,12 @@ if (!gotTheLock) {
     // La lista de no entregados vive en su propio archivo: electron-store reescribe el
     // archivo entero en cada cambio y el estado de la campaña se guarda por contacto.
     const failedListStore = new Store({ name: 'campaign-failed-contacts' });
-    const campaignPersistence = createCampaignPersistence({ campaignStore: store, failedStore: failedListStore });
+    const campaignPersistence = createCampaignPersistence({
+        campaignStore: store,
+        failedStore: failedListStore,
+        journal: createFileJournal(path.join(app.getPath('userData'), 'campaign-failed-contacts.journal')),
+        onError: (error) => logger.warn(`main.js: no se pudo guardar la lista de no entregados: ${error.message}`)
+    });
 
     const APP_BRAND = brandFromPackageName(packageInfo.name);
     const APP_VERSION = normalizeAppVersion(app.getVersion());

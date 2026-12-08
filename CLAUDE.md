@@ -23,8 +23,8 @@
 - **Node.js** - Backend runtime
 
 ### Key Dependencies
-- **whatsapp-web.js** (v1.34.1) - WhatsApp Web API client
-- **puppeteer** (v24.17.1) - Headless Chrome automation for WhatsApp
+- **@whiskeysockets/baileys** (v6.7.x) - WhatsApp client over WebSocket, no browser (`bot/adapters/baileys-adapter.js`). The app no longer uses whatsapp-web.js nor puppeteer; `whatsapp-config.json` and the puppeteer options in `bot/managers/client-manager.js` are leftovers from that stage
+- **pino** - Baileys' own logger (console only)
 - **electron-updater** (v6.6.2) - Auto-update functionality
 - **electron-store** (v10.1.0) - Persistent data storage
 - **@fluentui/react-components** (v9.69.0) - Microsoft Fluent UI design system
@@ -47,7 +47,13 @@ WA---Pixibot/
 ├── electron/                    # Electron main process
 │   ├── main.js                 # Main process entry point (IPC handlers, license validation, auto-updater)
 │   ├── preload.js              # Preload script for IPC bridge
-│   └── config.js               # Server configuration (dev/prod)
+│   ├── config.js               # Server configuration (dev/prod)
+│   ├── app-identity.js         # Brand (from package.json name) and x.y.z version sent to the server
+│   ├── license-server.js       # Requests to the license server (never rejects), token renewal check
+│   ├── send-reports.js         # POST /report: send summaries queue (max 50, backoff, 429/401/400 rules)
+│   ├── diagnostics.js          # POST /diagnostic: last 2 MB of app.log, redacted and gzipped
+│   ├── campaign-persistence.js # Campaign state + undelivered list (separate store + append-only journal)
+│   └── failed-export.js        # "Exportar no entregados" Excel: original columns + "Motivo"
 │
 ├── src/                        # React application source
 │   ├── components/             # React UI components
@@ -59,12 +65,22 @@ WA---Pixibot/
 │   │   ├── SessionStatusIndicator.js  # WhatsApp connection status
 │   │   └── UpdateNotification.js      # Auto-update notifications
 │   ├── App.js                  # Main React application component
+│   ├── campaignFigures.js      # Sent / failed / "sin detalle" / success rate shown in Step4 (one place)
+│   ├── diagnosticTexts.js      # Texts per diagnostic failure kind
 │   ├── index.js                # React entry point
 │   ├── config.js               # Frontend configuration
 │   └── styles/                 # CSS stylesheets
 │
 ├── bot/                        # WhatsApp bot logic
-│   └── whatsapp-logic.js       # Core WhatsApp campaign management (33k+ tokens)
+│   ├── whatsapp-logic.js       # Core WhatsApp campaign management (33k+ tokens)
+│   ├── adapters/               # baileys-adapter.js (the live client), base-adapter.js
+│   ├── managers/               # client-manager.js, session-manager.js
+│   ├── config/defaults.js
+│   └── utils/
+│       ├── logger.js           # app.log transport (5 MB x 3, tailable); every line is redacted on write
+│       ├── redact.js           # Redaction of phones, emails, tokens and Windows user folder (linear time)
+│       ├── send-errors.js      # Error classes, restriction rule, campaign counters, event types
+│       ├── error-handler.js, file-ops.js, retry.js
 │
 ├── brands/                     # Multi-brand configuration system
 │   ├── pixibot/
@@ -91,7 +107,7 @@ WA---Pixibot/
 │
 ├── package.json                # NPM configuration and scripts
 ├── webpack.config.js           # Webpack build configuration
-├── whatsapp-config.json        # Puppeteer/WhatsApp configuration
+├── whatsapp-config.json        # Leftover from the whatsapp-web.js/puppeteer stage
 ├── DEVELOPMENT_SETUP.md        # Development environment setup (Spanish)
 └── README.md                   # Project README
 
@@ -223,8 +239,7 @@ window.electronAPI.on('update-available', (info) => { ... })
 
 ### 3. WhatsApp Session Management
 
-- Uses `puppeteer` to launch headless Chrome
-- `whatsapp-web.js` connects to WhatsApp Web
+- Baileys connects to WhatsApp over WebSocket (no browser)
 - Session data stored in `userData/session/`
 - QR code authentication via IPC events
 - Auto-reconnect on disconnection
@@ -444,7 +459,7 @@ npm run post-migrate:pixibot
 ### Configuration Files
 - `package.json` - NPM scripts, dependencies, electron-builder config
 - `webpack.config.js` - Webpack build configuration
-- `whatsapp-config.json` - Puppeteer headless configuration
+- `whatsapp-config.json` - Leftover from the puppeteer stage (not used by Baileys)
 - `brands/*/brand.config.json` - Brand-specific settings
 - `electron/config.js` - Server URLs (dev/prod)
 
@@ -493,8 +508,6 @@ app.getPath('userData') // Base user data directory
 ## Troubleshooting Common Issues
 
 ### WhatsApp Won't Connect
-- Check `whatsapp-config.json` puppeteer args
-- Verify Chrome installation (puppeteer uses bundled Chrome)
 - Check session data in `userData/session/`
 - Look for errors in `userData/logs/app.log`
 - Try logout and re-authenticate

@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { campaignFigures } from '../campaignFigures';
 import {
     Button,
     Textarea,
@@ -46,12 +47,14 @@ function formatCount(value) {
     return numberFormat.format(Number.isFinite(value) ? value : 0);
 }
 
-/** Tasa de éxito sobre lo procesado. Con fallos nunca muestra 100%. */
-function successRateText(sent, failed) {
-    const processed = sent + failed;
-    if (processed <= 0) return '—';
-    if (failed === 0) return '100%';
-    const rate = Math.min(99.9, Math.round((sent / processed) * 1000) / 10);
+function untrackedDetail(count) {
+    const who = count === 1 ? '1 contacto se procesó' : `${formatCount(count)} contactos se procesaron`;
+    return `${who} con una versión anterior de la app y no ${count === 1 ? 'tiene' : 'tienen'} detalle de envío: no se cuentan como enviados ni como fallidos.`;
+}
+
+function successRateText(rate) {
+    if (rate === null) return '—';
+    if (rate === 100) return '100%';
     return `${rate.toLocaleString('es', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
 }
 
@@ -384,6 +387,11 @@ const useStyles = makeStyles({
         backgroundColor: ERROR_RED,
         transition: 'width 0.4s ease',
     },
+    progressUntracked: {
+        height: '100%',
+        backgroundColor: '#adb5bd',
+        transition: 'width 0.4s ease',
+    },
     restrictionBadge: {
         backgroundColor: '#fdecea',
         color: '#842029',
@@ -575,14 +583,20 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
 
     const isPaused = campaign.status === 'paused';
     const isFinished = campaign.status === 'finished';
-    const currentIndex = campaign.config.currentIndex || 0;
-    const total = campaign.total || 0;
-    const sentCount = campaign.sent || 0;
-    const failedCount = (campaign.failedCount || 0) + (campaign.skippedCount || 0);
-    const remaining = Math.max(0, total - currentIndex);
-    const progressPercent = total > 0 ? Math.round((currentIndex / total) * 100) : 0;
-    const failedWidth = total > 0 ? Math.min(100, (failedCount / total) * 100) : 0;
-    const sentWidth = total > 0 ? Math.max(0, Math.min(100 - failedWidth, ((currentIndex - failedCount) / total) * 100)) : 0;
+    const figures = campaignFigures(campaign);
+    const {
+        total,
+        processed: currentIndex,
+        sent: sentCount,
+        failed: failedCount,
+        untracked: untrackedCount,
+        remaining,
+        progressPercent,
+        sentWidth,
+        failedWidth,
+        untrackedWidth
+    } = figures;
+    const rateText = successRateText(figures.successRate);
 
     const restriction = campaign.restriction && campaign.restriction.since ? campaign.restriction : null;
     const showRestrictionNotice = isPaused && !!restriction;
@@ -688,7 +702,7 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
             )}
 
             {/* Finished Banner */}
-            {isFinished && failedCount === 0 && (
+            {figures.banner === 'success' && (
                 <div className={styles.finishedBanner}>
                     <div className={styles.successIcon}>
                         <CheckmarkCircle48Filled style={{ color: '#155724', fontSize: '64px' }} />
@@ -704,13 +718,13 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                         </div>
                         <div className={styles.statRow}>
                             <Text weight="semibold">Tasa de Éxito:</Text>
-                            <Text style={{ color: '#155724', fontWeight: '600' }}>{successRateText(sentCount, failedCount)}</Text>
+                            <Text style={{ color: '#155724', fontWeight: '600' }}>{rateText}</Text>
                         </div>
                     </div>
                 </div>
             )}
 
-            {isFinished && failedCount > 0 && (
+            {figures.banner === 'mixed' && (
                 <div className={mergeClasses(styles.finishedBanner, styles.finishedBannerMixed)}>
                     <div className={styles.successIcon}>
                         <Warning48Filled style={{ color: '#856404', fontSize: '64px' }} />
@@ -718,7 +732,11 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                     <div className={mergeClasses(styles.finishedTitle, styles.finishedTitleMixed)}>
                         {campaign.config.campaignName || 'CAMPAÑA'} FINALIZADA
                     </div>
-                    <Text size={400}>La campaña terminó, pero algunos mensajes no se pudieron enviar.</Text>
+                    <Text size={400}>
+                        {failedCount > 0
+                            ? 'La campaña terminó, pero algunos mensajes no se pudieron enviar.'
+                            : 'La campaña terminó. Parte de los contactos no tiene detalle de envío.'}
+                    </Text>
                     <div className={mergeClasses(styles.statsTable, styles.statsTableStacked)}>
                         <div className={styles.statRow}>
                             <Text weight="semibold">Enviados:</Text>
@@ -728,11 +746,21 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                             <Text weight="semibold">Fallidos:</Text>
                             <Text style={{ color: ERROR_RED, fontWeight: '600' }}>{formatCount(failedCount)}</Text>
                         </div>
+                        {untrackedCount > 0 && (
+                            <div className={styles.statRow}>
+                                <Text weight="semibold">Sin detalle:</Text>
+                                <Text>{formatCount(untrackedCount)}</Text>
+                            </div>
+                        )}
                         <div className={styles.statRow}>
                             <Text weight="semibold">Tasa de éxito:</Text>
-                            <Text style={{ fontWeight: '600' }}>{successRateText(sentCount, failedCount)}</Text>
+                            <Text style={{ fontWeight: '600' }}>{rateText}</Text>
                         </div>
                     </div>
+                    {untrackedCount > 0 && (
+                        <Text className={styles.exportHint}>{untrackedDetail(untrackedCount)} La tasa de éxito se calcula sin ellos.</Text>
+                    )}
+                    {failedCount > 0 && (
                     <div className={styles.exportArea}>
                         <Button
                             appearance="primary"
@@ -745,6 +773,7 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                         </Button>
                         <Text className={styles.exportHint}>Un Excel con los contactos y el motivo, listo para una campaña nueva.</Text>
                     </div>
+                    )}
                 </div>
             )}
 
@@ -816,7 +845,11 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                     >
                         <div className={styles.progressSent} style={{ width: `${sentWidth}%` }} />
                         <div className={styles.progressFailed} style={{ width: `${failedWidth}%` }} />
+                        <div className={styles.progressUntracked} style={{ width: `${untrackedWidth}%` }} />
                     </div>
+                    {untrackedCount > 0 && (
+                        <Text className={styles.exportHint}>{untrackedDetail(untrackedCount)}</Text>
+                    )}
                 </div>
             )}
 

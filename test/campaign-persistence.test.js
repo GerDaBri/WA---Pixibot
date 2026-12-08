@@ -181,6 +181,93 @@ test('una campaña de 20.000 fallidos no reescribe 1,5 MB por contacto', () => {
     assert.ok(failedStore.maxWriteBytes > 1000000, 'la lista completa sí se guardó una vez');
 });
 
+function memoryJournal() {
+    const journal = {
+        text: '',
+        bytesAppended: 0,
+        appends: 0,
+        append: (chunk) => { journal.text += chunk; journal.bytesAppended += Buffer.byteLength(chunk); journal.appends++; },
+        read: () => journal.text,
+        clear: () => { journal.text = ''; }
+    };
+    return journal;
+}
+
+test('clase: un cierre forzado en cualquier punto deja la lista guardada igual al contador', () => {
+    // Secuencia con éxitos, fallos y omitidos, una pausa en el medio y otra campaña al final.
+    const steps = [];
+    for (let i = 0; i < 60; i++) steps.push(i % 3 === 0 ? 'ok' : (i % 3 === 1 ? 'failed' : 'skipped'));
+    for (let crashAt = 0; crashAt <= steps.length; crashAt++) {
+        const campaignStore = countingStore();
+        const failedStore = countingStore();
+        const journal = memoryJournal();
+        const persistence = createCampaignPersistence({ campaignStore, failedStore, journal });
+        const failedContacts = [];
+        let failedCount = 0;
+        let skippedCount = 0;
+        for (let i = 0; i < crashAt; i++) {
+            if (steps[i] === 'failed') failedCount++;
+            if (steps[i] === 'skipped') skippedCount++;
+            if (steps[i] !== 'ok') failedContacts.push({ index: i, numero: numberFor(i), motivo: steps[i] });
+            const status = i === 30 ? 'paused' : 'running';
+            persistence.onProgress({ id: 'campaign-1', status, failedCount, skippedCount, failedContacts: [...failedContacts] });
+        }
+        // Cierre forzado: no hay saveFull. Otro proceso lee lo que quedó en disco.
+        const stored = createCampaignPersistence({ campaignStore, failedStore, journal }).loadStored();
+        const savedLength = stored && Array.isArray(stored.failedContacts) ? stored.failedContacts.length : 0;
+        assert.equal(savedLength, failedCount + skippedCount, `corte en el paso ${crashAt}`);
+        if (stored && stored.failedContacts) {
+            assert.deepEqual(stored.failedContacts.map(f => f.index), failedContacts.map(f => f.index), `orden e índices en el paso ${crashAt}`);
+        }
+        assert.ok(failedStore.writes <= 1, `la lista completa solo se escribe al pausar (paso ${crashAt}: ${failedStore.writes})`);
+    }
+});
+
+test('anexo: una línea cortada a medias no rompe la lectura y la lista de otra campaña no se mezcla', () => {
+    const campaignStore = countingStore();
+    const failedStore = countingStore();
+    const journal = memoryJournal();
+    const persistence = createCampaignPersistence({ campaignStore, failedStore, journal });
+    const items = [{ index: 1, numero: numberFor(1), motivo: 'x' }, { index: 4, numero: numberFor(4), motivo: 'y' }];
+    persistence.onProgress({ id: 'campaign-1', status: 'running', failedCount: 2, failedContacts: items });
+    journal.text += '{"c":"campaign-1","i":9,"n":"5049';
+    journal.text += '\n{"c":"campaign-otra","i":7,"n":"1","m":"z"}\n';
+    const stored = createCampaignPersistence({ campaignStore, failedStore, journal }).loadStored();
+    assert.deepEqual(stored.failedContacts.map(f => f.index), [1, 4]);
+});
+
+test('anexo: 20.000 no entregados escriben bytes en proporción a la lista, no a su cuadrado', () => {
+    const campaignStore = countingStore();
+    const failedStore = countingStore();
+    const journal = memoryJournal();
+    const persistence = createCampaignPersistence({ campaignStore, failedStore, journal });
+    const failedContacts = [];
+    const base = { id: 'campaign-1', status: 'running', sent: 0, total: 20000 };
+    for (let i = 0; i < 20000; i++) {
+        failedContacts.push({ index: i, numero: numberFor(i), motivo: 'WhatsApp rechazó el mensaje' });
+        persistence.onProgress({ ...base, failedCount: i + 1, failedContacts });
+    }
+    assert.equal(failedStore.writes, 0, 'mientras envía no se reescribe la lista');
+    assert.ok(journal.bytesAppended < 20000 * 120, `anexo: ${journal.bytesAppended} bytes`);
+    persistence.onProgress({ ...base, status: 'paused', failedCount: 20000, failedContacts });
+    assert.equal(failedStore.writes, 1);
+    assert.equal(journal.text, '', 'al guardar la lista completa el anexo se vacía');
+    assert.equal(createCampaignPersistence({ campaignStore, failedStore, journal }).loadStored().failedContacts.length, 20000);
+});
+
+test('anexo en archivo: se escribe, se lee y se borra', () => {
+    const { createFileJournal } = require('../electron/campaign-persistence');
+    const file = path.join(tmpDir, 'journal-test.jsonl');
+    const journal = createFileJournal(file);
+    assert.equal(journal.read(), '');
+    journal.append('a\n');
+    journal.append('b\n');
+    assert.equal(journal.read(), 'a\nb\n');
+    journal.clear();
+    assert.equal(fs.existsSync(file), false);
+    journal.clear();
+});
+
 test('guardado completo al cerrar la app: escribe la lista aunque la campaña siga corriendo', () => {
     const campaignStore = countingStore();
     const failedStore = countingStore();

@@ -15,27 +15,9 @@ import {
     shorthands,
 } from '@fluentui/react-components';
 import { Copy20Regular, Checkmark20Regular, ErrorCircle20Regular } from '@fluentui/react-icons';
+import { diagnosticFailureText } from '../diagnosticTexts';
 
 const NOTE_MAX_CHARS = 500;
-
-const FAILURE_TEXTS = {
-    offline: {
-        title: 'No hay conexión con el servidor.',
-        detail: 'Revisá tu internet y probá de nuevo. Lo que escribiste no se perdió.',
-    },
-    unauthorized: {
-        title: 'Tu licencia no está activa en este equipo.',
-        detail: 'Revisá tu licencia en «Ver Licencia» y probá de nuevo. Lo que escribiste no se perdió.',
-    },
-    rate_limited: {
-        title: 'Ya se mandaron varios diagnósticos hoy.',
-        detail: 'Probá de nuevo más tarde. Lo que escribiste no se perdió.',
-    },
-    server: {
-        title: 'El servidor no pudo recibir el diagnóstico.',
-        detail: 'Probá de nuevo en unos minutos. Lo que escribiste no se perdió.',
-    },
-};
 
 const useStyles = makeStyles({
     text: {
@@ -89,7 +71,7 @@ const DiagnosticDialog = ({ triggerStyle }) => {
     const [step, setStep] = useState('form'); // form | sending | done | error
     const [note, setNote] = useState('');
     const [code, setCode] = useState('');
-    const [failure, setFailure] = useState(FAILURE_TEXTS.server);
+    const [failure, setFailure] = useState(diagnosticFailureText('server'));
     const [copied, setCopied] = useState(false);
     const codeRef = useRef(null);
 
@@ -113,10 +95,10 @@ const DiagnosticDialog = ({ triggerStyle }) => {
                 setStep('done');
                 return;
             }
-            setFailure(FAILURE_TEXTS[result && result.kind] || FAILURE_TEXTS.server);
+            setFailure(diagnosticFailureText(result && result.kind));
         } catch (error) {
             console.error('DiagnosticDialog: error sending diagnostic:', error);
-            setFailure(FAILURE_TEXTS.server);
+            setFailure(diagnosticFailureText('server'));
         }
         setStep('error');
     };
@@ -222,7 +204,7 @@ const DiagnosticDialog = ({ triggerStyle }) => {
                                 <DialogTrigger disableButtonEnhancement>
                                     <Button appearance="secondary">Cerrar</Button>
                                 </DialogTrigger>
-                                <Button appearance="primary" onClick={send}>Reintentar</Button>
+                                {failure.canRetry && <Button appearance="primary" onClick={send}>Reintentar</Button>}
                             </DialogActions>
                         </>
                     )}

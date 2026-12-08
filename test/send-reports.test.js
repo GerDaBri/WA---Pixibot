@@ -17,7 +17,7 @@ const { brandFromPackageName, normalizeAppVersion } = require('../electron/app-i
 
 // Contrato del servidor (licencias-server/report.php).
 const REPORT_KEYS = ['brand', 'app_version', 'campaign_id', 'event', 'period_start', 'period_end', 'sent', 'failed', 'errors', 'auto_pauses', 'restriction'].sort();
-const EVENTS = ['periodic', 'paused_restriction', 'paused_failures', 'paused_rate_limit', 'paused_user', 'finished', 'stopped'];
+const EVENTS = ['periodic', 'paused_restriction', 'paused_failures', 'paused_rate_limit', 'paused_session', 'paused_user', 'finished', 'stopped'];
 
 function assertMatchesContract(report, nowS) {
     assert.deepEqual(Object.keys(report).sort(), REPORT_KEYS);
@@ -179,7 +179,12 @@ test('resumen: un id de campaña fuera del contrato no arma nada', () => {
 
 test('respuesta: cada código lleva a su acción', () => {
     const base = RETRY_BASE_MS;
-    assert.deepEqual(decideOnResponse({ status: 200, body: { success: true } }, base), { action: 'done' });
+    assert.equal(decideOnResponse({ status: 200, body: { success: true } }, base).action, 'done');
+    const partial = decideOnResponse({ status: 200, body: { success: true, saved: 1, rejected: [{ index: 1, error: 'invalid event' }] } }, base);
+    assert.equal(partial.action, 'done', 'con 200 el lote entero sale de la cola');
+    assert.deepEqual(partial.rejected, [{ index: 1, error: 'invalid event' }]);
+    assert.equal(decideOnResponse({ status: 429, body: { retry_after: 86400 } }, base).delayMs, 86400 * 1000, 'el tope diario puede pedir esperar un día');
+    assert.equal(decideOnResponse({ status: 429, body: { retry_after: 10 * 86400 } }, base).delayMs, 86400 * 1000);
     assert.equal(decideOnResponse({ status: 401 }, base).action, 'discard');
     assert.equal(decideOnResponse({ status: 403 }, base).action, 'discard');
     assert.equal(decideOnResponse({ status: 400, body: { error: 'reports[0]: invalid brand' } }, base).action, 'discard');
@@ -217,7 +222,7 @@ test('cola: un evento nuevo arma un resumen y repetirlo no duplica', async () =>
     assert.equal(h.calls.length, 1);
     assert.equal(h.calls[0].reports.length, 1);
     assert.equal(h.calls[0].reports[0].event, 'paused_user');
-    assert.equal(h.calls[0].reports[0].sent, 10);
+    assert.equal(h.calls[0].reports[0].sent, 7, 'cuenta desde la primera vez que vio la campaña');
     assertMatchesContract(h.calls[0].reports[0], h.nowS());
     assert.equal(h.sender.pendingCount(), 0);
 });
@@ -253,7 +258,83 @@ test('cola: el periódico sale cada 30 minutos solo con la campaña corriendo', 
     assert.equal(h.sender.pendingCount(), 1, 'pausada no arma periódico');
     const queued = h.store.get(STORE_KEYS.queue)[0].report;
     assert.equal(queued.event, 'periodic');
-    assert.equal(queued.sent, 41);
+    assert.equal(queued.sent, 40);
+});
+
+test('clase: el primer resumen de una campaña que el registro no conocía no cuenta lo histórico', async () => {
+    const firstSightings = [
+        ['nueva, en cero', { status: 'running', sent: 0, failedCount: 0, skippedCount: 0 }],
+        ['restaurada de la versión anterior', { status: 'running', sent: 800, currentIndex: 1000, untrackedCount: 200 }],
+        ['restaurada con fallidos', { status: 'running', sent: 500, failedCount: 30, skippedCount: 5, stats: { errorCounts: { restriction: 3, timeout: 27 }, autoPauses: 2 } }],
+        ['restaurada y vista primero con un evento', { status: 'paused', sent: 800, failedCount: 4, lastEvent: { type: 'paused_session', at: 'p0' } }]
+    ];
+    const laterChanges = [
+        ['sin cambios', {}],
+        ['10 enviados más', { sent: 10 }],
+        ['10 enviados y 2 fallidos más', { sent: 10, failedCount: 2 }]
+    ];
+    for (const [name, first] of firstSightings) {
+        for (const [changeName, change] of laterChanges) {
+            for (const via of ['evento', 'periódico']) {
+                const h = harness();
+                const base = campaign(first);
+                h.sender.onCampaignUpdate(base);
+                const next = campaign({
+                    ...first,
+                    status: 'running',
+                    sent: base.sent + (change.sent || 0),
+                    failedCount: (base.failedCount || 0) + (change.failedCount || 0)
+                });
+                if (via === 'evento') {
+                    h.sender.onCampaignUpdate({ ...next, status: 'paused', lastEvent: { type: 'paused_user', at: `u-${name}` } });
+                } else {
+                    h.sender.onTick(next);
+                    h.advance(PERIODIC_INTERVAL_MS);
+                    h.sender.onTick(next);
+                }
+                await h.sender.flush();
+                const reports = h.calls.flatMap(call => call.reports);
+                const totalSent = reports.reduce((sum, r) => sum + r.sent, 0);
+                const totalFailed = reports.reduce((sum, r) => sum + r.failed, 0);
+                const label = `${name} / ${changeName} / ${via}`;
+                assert.equal(totalSent, change.sent || 0, `${label}: enviados del período`);
+                assert.equal(totalFailed, change.failedCount || 0, `${label}: fallidos del período`);
+                for (const r of reports) assertMatchesContract(r, h.nowS());
+            }
+        }
+    }
+});
+
+test('cola: con 200 y rechazados, el lote sale entero y queda una sola línea en el log', async () => {
+    const lines = [];
+    let nowMs = Date.UTC(2026, 11, 8, 18, 0, 0);
+    const store = memoryStore();
+    const sender = createReportSender({
+        store, brand: 'pixibot', appVersion: '1.2.0', now: () => nowMs,
+        log: { info: (m) => lines.push(['info', m]), warn: (m) => lines.push(['warn', m]) },
+        send: async () => ({ status: 200, body: { success: true, saved: 1, rejected: [{ index: 1, error: 'invalid event' }] } }),
+        setTimer: () => null, clearTimer: () => {}
+    });
+    sender.onCampaignUpdate(campaign());
+    sender.onCampaignUpdate(campaign({ status: 'paused', sent: 1, lastEvent: { type: 'paused_user', at: 'a' } }));
+    sender.onCampaignUpdate(campaign({ status: 'paused', sent: 2, lastEvent: { type: 'paused_session', at: 'b' } }));
+    assert.equal(await sender.flush(), 'done');
+    assert.equal(sender.pendingCount(), 0);
+    const warnings = lines.filter(([level]) => level === 'warn');
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0][1], /guardó 1 de 2 .*rechazó 1: #1 invalid event/);
+});
+
+test('eventos: los que arma la campaña son los mismos que manda el resumen, incluida la pausa por sesión', () => {
+    const { LAST_EVENT_TYPES } = require('../bot/utils/send-errors');
+    assert.ok(LAST_EVENT_TYPES.includes('paused_session'));
+    for (const type of LAST_EVENT_TYPES) {
+        const h = harness();
+        h.sender.onCampaignUpdate(campaign());
+        h.sender.onCampaignUpdate(campaign({ status: 'paused', sent: 1, lastEvent: { type, at: 'x' } }));
+        assert.equal(h.sender.pendingCount(), 1, type);
+        assert.equal(h.store.get(STORE_KEYS.queue)[0].report.event, type);
+    }
 });
 
 test('cola: nunca pasa de 50; se descartan los más viejos', () => {

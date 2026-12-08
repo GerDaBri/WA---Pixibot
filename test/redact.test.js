@@ -1,95 +1,211 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { redactSensitive, maskDigits, TOKEN_PLACEHOLDER } = require('../electron/redact');
+const { redactSensitive, maskDigits, TOKEN_PLACEHOLDER, USER_PLACEHOLDER } = require('../bot/utils/redact');
 
-// Cualquier corrida de 8 dígitos o más que quede a la vista es un número sin tapar.
-const LONG_DIGIT_RUN = /\d{8,}/;
+// ----------------------------------------------------------------------------
+// Verificador propio (no usa el módulo): corridas de dígitos de cualquier sistema
+// de numeración, contando como parte de la corrida espacios, guiones, . ( ) / +.
+// Las fechas ISO y los ids de campaña no cuentan: se dejan a la vista a propósito.
+// ----------------------------------------------------------------------------
 
-function digitsOf(text) {
-    return text.replace(/\D/g, '');
+const SEPARATOR = /[\s\p{Pd}.()/+]/u;
+const DIGIT = /\p{Nd}/u;
+const ALLOWED_LONG = /(?:19|20)\d\d-[01]\d-[0-3]\d(?:[T ][0-2]\d:[0-5]\d(?::[0-5]\d(?:[.,]\d{1,9})?)?(?:Z|[+-][0-2]\d:?[0-5]\d)?)?|campaign-\d{10,14}/gu;
+
+function longDigitRuns(text, min = 8) {
+    const clean = text.normalize('NFKC').replace(ALLOWED_LONG, ' ');
+    const runs = [];
+    let digits = '';
+    let pending = '';
+    for (const ch of clean) {
+        if (DIGIT.test(ch)) {
+            digits += ch;
+            pending = '';
+        } else if (SEPARATOR.test(ch) && digits) {
+            pending += ch;
+        } else {
+            if (digits.length >= min) runs.push(digits);
+            digits = '';
+            pending = '';
+        }
+    }
+    if (digits.length >= min) runs.push(digits);
+    return runs;
+}
+
+function asciiDigits(text) {
+    return Array.from(text.normalize('NFKC')).map(ch => {
+        const code = ch.codePointAt(0);
+        if (code >= 0x30 && code <= 0x39) return ch;
+        if (code >= 0x660 && code <= 0x669) return String(code - 0x660);
+        if (code >= 0x6f0 && code <= 0x6f9) return String(code - 0x6f0);
+        if (code >= 0x966 && code <= 0x96f) return String(code - 0x966);
+        return '';
+    }).join('');
+}
+
+function assertNoPhone(out, phone, label) {
+    const runs = longDigitRuns(out);
+    assert.deepEqual(runs, [], `${label}: quedó una corrida de ${runs[0] && runs[0].length} dígitos en «${out}»`);
+    assert.ok(!asciiDigits(out).includes(phone), `${label}: quedan todos los dígitos en «${out}»`);
 }
 
 // ----------------------------------------------------------------------------
-// Teléfonos: todas las formas en que un número llega al registro
+// Teléfonos: cada número en todas sus formas
 // ----------------------------------------------------------------------------
 
-const PHONE_CASES = [
-    // [descripción, texto, número completo que no puede quedar]
-    ['8 dígitos locales', 'Mensaje a contacto 99998888 enviado', '99998888'],
-    ['11 dígitos con código de país', 'Mensaje a contacto 50499998888 enviado', '50499998888'],
-    ['15 dígitos', 'numero 123456789012345 fin', '123456789012345'],
-    ['con +', 'Enviando a +50499998888', '50499998888'],
-    ['JID s.whatsapp.net', 'jid 50499998888@s.whatsapp.net ok', '50499998888'],
-    ['JID c.us', 'jid 50499998888@c.us ok', '50499998888'],
-    ['JID con dispositivo', 'jid 50499998888:12@s.whatsapp.net', '50499998888'],
-    ['en JSON como texto', '{"numero":"50499998888","nombre":"Ana"}', '50499998888'],
-    ['en JSON como número', '{"numero":50499998888}', '50499998888'],
-    ['lista de supervisores', '"supervisorNumbers":["5049999999","50488887777"]', '5049999999'],
-    ['con guion', 'Mensaje a contacto 9999-8888 enviado', '99998888'],
-    ['con espacios y código', 'contacto +504 9999 8888 enviado', '50499998888'],
-    ['con paréntesis', 'tel (504) 9999-8888', '50499998888'],
-    ['pegado a un texto', 'numero=50499998888;', '50499998888'],
-    ['al principio de la línea', '50499998888 rechazado', '50499998888'],
-    ['al final de la línea', 'rechazado 50499998888', '50499998888']
-];
+const PHONES = ['99998888', '5049999888', '50499998888', '1305555012', '13055550123', '5215512345678', '123456789012345', '1234567890123456'];
 
-for (const [name, text, phone] of PHONE_CASES) {
-    test(`teléfono tapado: ${name}`, () => {
-        const out = redactSensitive(text);
-        assert.ok(!out.includes(phone), `quedó el número completo: ${out}`);
-        assert.ok(!digitsOf(out).includes(digitsOf(phone)), `quedan todos los dígitos: ${out}`);
-        assert.doesNotMatch(out, LONG_DIGIT_RUN, `quedó una corrida larga de dígitos: ${out}`);
-        assert.match(out, /\*/, `no se tapó nada: ${out}`);
+function groupings(digits) {
+    const n = digits.length;
+    const plans = [[n], [Math.ceil(n / 2), Math.floor(n / 2)], [3, ...splitEven(n - 3, 4)], [...splitEven(n - 4, 2), 4], [2, 2, ...splitEven(n - 4, 4)], splitEven(n, 2), splitEven(n, 3), splitEven(n, 1)];
+    return plans.map(plan => {
+        const parts = [];
+        let at = 0;
+        for (const size of plan) {
+            if (size <= 0 || at >= n) continue;
+            parts.push(digits.slice(at, at + size));
+            at += size;
+        }
+        if (at < n) parts.push(digits.slice(at));
+        return parts;
     });
 }
+
+function splitEven(total, size) {
+    const out = [];
+    for (let left = total; left > 0; left -= size) out.push(Math.min(size, left));
+    return out;
+}
+
+const SEPARATORS = [' ', '-', '.', '/', '  ', ' - ', '\u00a0', '\u2009', '\u2013', '\u2011', '%20'];
+
+const DIGIT_SETS = {
+    ascii: (d) => d,
+    anchoCompleto: (d) => Array.from(d).map(c => String.fromCharCode(0xff10 + Number(c))).join(''),
+    arabigo: (d) => Array.from(d).map(c => String.fromCharCode(0x660 + Number(c))).join(''),
+    devanagari: (d) => Array.from(d).map(c => String.fromCharCode(0x966 + Number(c))).join('')
+};
+
+const WRAPPERS = [
+    ['suelto', (p) => `Mensaje a contacto ${p} enviado`],
+    ['con +', (p) => `Enviando a +${p}`],
+    ['con + y paréntesis', (p) => `tel +(${p})`],
+    ['al principio', (p) => `${p} rechazado`],
+    ['al final', (p) => `rechazado ${p}`],
+    ['pegado a texto', (p) => `numero=${p};`],
+    ['JID', (p) => `jid ${p}@s.whatsapp.net`],
+    ['JID c.us', (p) => `jid ${p}@c.us`],
+    ['JID lid', (p) => `jid ${p}@lid`],
+    ['JID con dispositivo', (p) => `jid ${p}:12@s.whatsapp.net`],
+    ['JSON texto', (p) => `{"numero":"${p}","nombre":"Ana"}`],
+    ['JSON escapado', (p) => `{\\"numero\\":\\"${p}\\"}`],
+    ['con fecha delante', (p) => `2026-12-08 10:00:00 ${p}`],
+    ['con fecha ISO delante', (p) => `2026-12-08T10:00:00.000Z ${p}`],
+    ['entre corchetes', (p) => `[${p}]`]
+];
+
+test('clase: ningún teléfono queda completo, en ningún formato, separador, sistema de dígitos ni contexto', () => {
+    let checked = 0;
+    for (const phone of PHONES) {
+        for (const parts of groupings(phone)) {
+            for (const separator of SEPARATORS) {
+                for (const [setName, toSet] of Object.entries(DIGIT_SETS)) {
+                    const written = parts.map(toSet).join(separator);
+                    const forms = [written, `(${toSet(parts[0])}) ${parts.slice(1).map(toSet).join(separator)}`];
+                    for (const form of forms) {
+                        for (const [wrapName, wrap] of WRAPPERS) {
+                            const text = wrap(form);
+                            assert.ok(asciiDigits(text.replace(/%20/g, ' ')).includes(phone), `la entrada no trae el número: ${text}`);
+                            assertNoPhone(redactSensitive(text), phone, `${phone} ${setName} «${separator}» ${wrapName}`);
+                            checked++;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert.ok(checked > 20000, `se revisaron ${checked} formas`);
+});
+
+test('clase: los casos que se escapaban antes quedan tapados', () => {
+    const cases = [
+        '99-88-7766', '50 499 99 88 88', '504 99 99 88 88', '(504) 9999.8888', '504.9999.8888',
+        '+1 (305) 555 01 23', '1234567890123456@lid', '5 0 4 9 9 9 9 8 8 8 8',
+        '\uff15\uff10\uff14\uff19\uff19\uff19\uff19\uff18\uff18\uff18\uff18', '504%209999%208888', '%2B50499998888'
+    ];
+    for (const text of cases) {
+        assert.notDeepEqual(longDigitRuns(decodeURIComponent(`a ${text} b`)), [], `el verificador no ve ${text}`);
+        assert.deepEqual(longDigitRuns(redactSensitive(`a ${text} b`)), [], text);
+    }
+});
 
 test('teléfono: deja los 3 primeros y los 2 últimos dígitos', () => {
     assert.equal(redactSensitive('a 5049999886 b'), 'a 504*****86 b');
     assert.equal(redactSensitive('+50499998886'), '+504******86');
     assert.equal(redactSensitive('50499998886@s.whatsapp.net'), '504******86@s.whatsapp.net');
-    assert.equal(redactSensitive('50499998886@c.us'), '504******86@c.us');
+    assert.equal(redactSensitive('504 9999-8886'), '504******86');
     assert.equal(maskDigits('99998888'), '999***88');
     assert.equal(maskDigits('123456789012345'), '123**********45');
 });
 
-test('teléfono: el largo tapado coincide con el original', () => {
-    for (let length = 8; length <= 15; length++) {
-        const phone = '9'.repeat(length);
-        const out = redactSensitive(`x ${phone} y`);
-        assert.equal(out.length, `x ${phone} y`.length, `largo ${length}`);
+test('teléfono: menos de 8 dígitos no se toca', () => {
+    for (const text of ['índice 1234567', '9999-888', 'sent 2962, failed 38', '4:32 | Enviados: 2298']) {
+        assert.equal(redactSensitive(text), text);
     }
 });
 
-test('teléfono: varios números en la misma línea se tapan todos', () => {
-    const out = redactSensitive('de 50411112222 a 50433334444 y 9999-8888 2026-12-08');
-    assert.doesNotMatch(out, LONG_DIGIT_RUN);
-    assert.ok(!out.includes('9999-8888'));
+// ----------------------------------------------------------------------------
+// Emails: todas las formas
+// ----------------------------------------------------------------------------
+
+const LOCALS = ['ventas', 'ap.alvarez', 'gerardo+pruebas', '50499998888', 'juan_perez-1'];
+const DOMAINS = ['teknopro.hn', 'gmail.com', 'empresa.com.hn', 'local.test', 'sub-dominio.ejemplo.org'];
+const AT_FORMS = [['@', '@'], ['%40', '%40'], ['ancho completo', '\uff20']];
+const EMAIL_CONTEXTS = [(e) => `usuario ${e} ingresó`, (e) => `{"email":"${e}"}`, (e) => `<${e}>`, (e) => `${e}.`, (e) => `login:${e},ok`];
+
+test('clase: ningún email queda completo, se escriba como se escriba', () => {
+    for (const local of LOCALS) {
+        for (const domain of DOMAINS) {
+            for (const [atName, at] of AT_FORMS) {
+                for (const context of EMAIL_CONTEXTS) {
+                    const out = redactSensitive(context(`${local}${at}${domain}`));
+                    assert.ok(!out.includes(local), `${atName}: quedó «${local}» en «${out}»`);
+                    assert.ok(out.includes(`${local[0]}***@${domain}`), `${atName}: esperaba ${local[0]}***@${domain} en «${out}»`);
+                    assert.deepEqual(longDigitRuns(out), []);
+                }
+            }
+        }
+    }
+});
+
+test('email: un JID de WhatsApp no se trata como email', () => {
+    assert.equal(redactSensitive('50499998888@s.whatsapp.net'), '504******88@s.whatsapp.net');
 });
 
 // ----------------------------------------------------------------------------
-// Emails
+// Carpeta de usuario de Windows
 // ----------------------------------------------------------------------------
 
-const EMAIL_CASES = [
-    ['simple', 'usuario ventas@teknopro.hn ingresó', 'v***@teknopro.hn'],
-    ['con puntos', 'login ap.alvarez@gmail.com', 'a***@gmail.com'],
-    ['con +', 'cuenta gerardo+pruebas@empresa.com.hn', 'g***@empresa.com.hn'],
-    ['con dígitos', 'cuenta 50499998888@gmail.com', '5***@gmail.com'],
-    ['en JSON', '{"email":"cliente@local.test"}', 'c***@local.test']
-];
-
-for (const [name, text, expected] of EMAIL_CASES) {
-    test(`email tapado: ${name}`, () => {
-        const out = redactSensitive(text);
-        assert.ok(out.includes(expected), `esperaba ${expected} en: ${out}`);
-        assert.doesNotMatch(out, LONG_DIGIT_RUN);
-    });
-}
-
-test('email: un JID de WhatsApp no se trata como email', () => {
-    const out = redactSensitive('50499998888@s.whatsapp.net');
-    assert.equal(out, '504******88@s.whatsapp.net');
+test('clase: la carpeta de usuario no queda a la vista en ninguna forma de ruta', () => {
+    const names = ['gbfe', 'Juan Perez', 'maría.lópez'];
+    const forms = [
+        (n) => `C:\\Users\\${n}\\AppData\\Roaming\\pixibot\\logs`,
+        (n) => `C:\\\\Users\\\\${n}\\\\AppData`,
+        (n) => `C:/Users/${n}/AppData/Roaming`,
+        (n) => `c:\\users\\${n}`,
+        (n) => `"C:\\Users\\${n}"`,
+        (n) => `D:\\Documents and Settings\\${n}\\Desktop`,
+        (n) => `/home/${n}/.config`
+    ];
+    for (const name of names) {
+        for (const form of forms) {
+            const out = redactSensitive(`ruta ${form(name)} fin`);
+            assert.ok(!out.includes(name.normalize('NFKC')), `quedó «${name}» en «${out}»`);
+            assert.ok(out.includes(USER_PLACEHOLDER), out);
+        }
+    }
 });
 
 // ----------------------------------------------------------------------------
@@ -104,20 +220,17 @@ function fakeJwt(payload, signature = 'firma-de-prueba') {
 const SAMPLE_JWT = fakeJwt({ user_id: 1, device_unique_id: 'a1b2' });
 const UNSIGNED_JWT = `${fakeJwt({ user: 1 }).split('.').slice(0, 2).join('.')}.`;
 
-const TOKEN_CASES = [
-    ['suelto', `token ${SAMPLE_JWT} fin`],
-    ['en Authorization', `Authorization: Bearer ${SAMPLE_JWT}`],
-    ['en JSON', `{"token":"${SAMPLE_JWT}","valid":true}`],
-    ['sin firma', UNSIGNED_JWT]
-];
-
-for (const [name, text] of TOKEN_CASES) {
-    test(`token tapado: ${name}`, () => {
+test('clase: ningún token queda a la vista', () => {
+    const contexts = [
+        `token ${SAMPLE_JWT} fin`, `Authorization: Bearer ${SAMPLE_JWT}`, `{"token":"${SAMPLE_JWT}","valid":true}`,
+        UNSIGNED_JWT, `token=${SAMPLE_JWT}&x=1`, `token%3D${SAMPLE_JWT}`
+    ];
+    for (const text of contexts) {
         const out = redactSensitive(text);
         assert.ok(!out.includes('eyJ'), `quedó el token: ${out}`);
         assert.ok(out.includes(TOKEN_PLACEHOLDER));
-    });
-}
+    }
+});
 
 // ----------------------------------------------------------------------------
 // Lo que no es dato personal no se toca
@@ -127,10 +240,10 @@ test('un texto sin datos personales vuelve igual', () => {
     const lines = [
         '2026-12-08T21:18:00.123Z [INFO]: Campaign Finished: sent 2962, failed 38, skipped 0',
         '2026-12-08 21:18:00 [WARN]: Throttle: Adding 1500ms extra delay (level 2)',
+        '2026-12-08T21:18:00.123+02:00 resume campaign-1796770689826 (index 128)',
         '[2316] - PAUSA AUTOMÁTICA: 4:32 | Enviados: 2298',
         'Node.js version: 22.20.0 · Electron 37.10.3 · Baileys 6.7.24',
-        'Conectando a 192.168.0.1 puerto 8790',
-        'Fecha 08/12/2026 a las 19:03:45, índice 1234567',
+        'Conectando a 127.0.0.1 puerto 8790',
         '{"status":"paused","restriction":{"since":"2026-12-07T19:03:00.000Z","rejections":3}}',
         'Texto con tildes, ñ y comillas «así» — sin números de teléfono.'
     ];
@@ -146,21 +259,48 @@ test('texto vacío o que no es texto devuelve vacío', () => {
     assert.equal(redactSensitive(12345678), '');
 });
 
-test('un registro mezclado no conserva ningún número completo ni email', () => {
-    const log = [
-        `2026-12-08T19:03:00.000Z [INFO]: Login ok for ap.alvarez@gmail.com token ${SAMPLE_JWT}`,
-        '2026-12-08T19:03:01.000Z [INFO]: Message Send: Attempting to send message to 50499998888 (index 12)',
-        '2026-12-08T19:03:02.000Z [ERROR]: Message Send: Failed to send message to 50488887777@s.whatsapp.net: bad-request',
-        '2026-12-08T19:03:03.000Z [INFO]: whatsapp-logic: DEBUG - Contacto actual (index 13): {"numero":"9999-8888","nombre":"Luis"}',
-        '2026-12-08T19:03:04.000Z [INFO]: Supervisores: +504 3333 2222, 50411110000'
-    ].join('\n');
-    const out = redactSensitive(log);
-    assert.doesNotMatch(out, LONG_DIGIT_RUN);
-    assert.doesNotMatch(out, /[A-Za-z0-9._%+-]{2,}@(?!s\.whatsapp\.net)[A-Za-z0-9-]+\.[A-Za-z]{2,}/);
-    assert.ok(!out.includes('eyJ'));
-    for (const phone of ['50499998888', '50488887777', '9999-8888', '3333 2222', '50411110000']) {
-        assert.ok(!out.includes(phone), phone);
+test('tapar dos veces da lo mismo que una', () => {
+    const samples = [
+        `Login ok for ap.alvarez@gmail.com token ${SAMPLE_JWT} desde C:\\Users\\gbfe\\AppData`,
+        'Enviando a +504 9999-8888 y 50411110000@s.whatsapp.net',
+        '2026-12-08T19:03:00.000Z campaign-1796770689826 504.9999.8888'
+    ];
+    for (const sample of samples) {
+        const once = redactSensitive(sample);
+        assert.equal(redactSensitive(once), once);
     }
-    // Las fechas de cada línea siguen legibles.
-    assert.equal((out.match(/2026-12-08T19:03:0\d\.000Z/g) || []).length, 5);
+});
+
+// ----------------------------------------------------------------------------
+// Tiempo lineal: ninguna entrada puede trabar el proceso principal
+// ----------------------------------------------------------------------------
+
+const SIZE = 200 * 1024;
+const PATHOLOGICAL = [
+    ['local de email sin dominio', 'a'.repeat(SIZE) + '@'],
+    ['solo arrobas', '@'.repeat(SIZE)],
+    ['a@ repetido', 'a@'.repeat(SIZE / 2)],
+    ['dominio largo sin TLD', 'x@' + 'a'.repeat(SIZE)],
+    ['dígitos con espacios', '1 '.repeat(SIZE / 2)],
+    ['un dígito y espacios', '1' + ' '.repeat(SIZE) + 'x'],
+    ['guiones y dígitos sin final', '1-'.repeat(SIZE / 2) + 'x'],
+    ['barras', '\\'.repeat(SIZE) + 'Users'],
+    ['carpeta de usuario con nombre largo', 'C:\\Users\\' + 'a'.repeat(SIZE)],
+    ['muchas carpetas de usuario', 'C:\\Users\\ab '.repeat(SIZE / 12)],
+    ['eyJ repetido', 'eyJ'.repeat(SIZE / 3)],
+    ['eyJ con puntos', 'eyJa.'.repeat(SIZE / 5)],
+    ['porcentajes', '%'.repeat(SIZE)],
+    ['%40 repetido', 'a%40'.repeat(SIZE / 4)],
+    ['fechas pegadas', '2026-12-08'.repeat(SIZE / 10)],
+    ['dígitos de ancho completo', '\uff11'.repeat(SIZE)]
+];
+
+test('clase: tiempo lineal con entradas patológicas de 200 KB (menos de 200 ms cada una)', () => {
+    redactSensitive('calentamiento 50499998888 a@b.com');
+    for (const [name, text] of PATHOLOGICAL) {
+        const start = process.hrtime.bigint();
+        redactSensitive(text);
+        const ms = Number(process.hrtime.bigint() - start) / 1e6;
+        assert.ok(ms < 200, `${name}: ${ms.toFixed(1)} ms`);
+    }
 });

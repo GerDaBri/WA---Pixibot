@@ -79,7 +79,8 @@ test('fallo del envío en categorías que la pantalla explica', () => {
     assert.equal(failureKind({ status: 403 }), 'unauthorized');
     assert.equal(failureKind({ status: 429 }), 'rate_limited');
     assert.equal(failureKind({ status: 413 }), 'too_large');
-    for (const status of [400, 404, 411, 500, 507]) assert.equal(failureKind({ status }), 'server');
+    assert.equal(failureKind({ status: 507 }), 'storage');
+    for (const status of [400, 404, 411, 500]) assert.equal(failureKind({ status }), 'server');
 });
 
 test('token renovado: se guarda solo si viene uno distinto y con forma de token', () => {
@@ -97,4 +98,26 @@ test('token renovado: se guarda solo si viene uno distinto y con forma de token'
 test('URL del servidor sin barras dobles', () => {
     assert.equal(joinServerUrl('http://localhost/servidor/', '/report'), 'http://localhost/servidor/report');
     assert.equal(joinServerUrl('https://licencias.example.com', '/diagnostic'), 'https://licencias.example.com/diagnostic');
+});
+
+test('clase: cada respuesta del servidor tiene un texto, y lo que no se arregla solo no promete que se arregla', () => {
+    const { FAILURE_KINDS, failureKind } = require('../electron/diagnostics');
+    const { DIAGNOSTIC_FAILURE_TEXTS } = require('../src/diagnosticTexts');
+    const inputs = [{ networkError: true }, null];
+    for (let status = 100; status < 600; status++) if (status !== 200) inputs.push({ status });
+    const seen = new Set();
+    for (const input of inputs) {
+        const kind = failureKind(input);
+        assert.ok(FAILURE_KINDS.includes(kind), `${JSON.stringify(input)} -> ${kind}`);
+        assert.ok(DIAGNOSTIC_FAILURE_TEXTS[kind], `sin texto para ${kind}`);
+        seen.add(kind);
+    }
+    assert.deepEqual([...seen].sort(), [...FAILURE_KINDS].sort(), 'todos los tipos se alcanzan y todos tienen texto');
+    assert.equal(failureKind({ status: 507 }), 'storage');
+    for (const [kind, text] of Object.entries(DIAGNOSTIC_FAILURE_TEXTS)) {
+        const promise = /prob[aá] de nuevo|unos minutos|más tarde/i.test(`${text.title} ${text.detail}`);
+        assert.equal(promise, text.canRetry, `${kind}: el texto y el botón Reintentar tienen que decir lo mismo`);
+    }
+    assert.equal(DIAGNOSTIC_FAILURE_TEXTS.storage.title, 'No se pudo guardar el diagnóstico.');
+    assert.equal(DIAGNOSTIC_FAILURE_TEXTS.storage.detail, 'Avisá a soporte.');
 });

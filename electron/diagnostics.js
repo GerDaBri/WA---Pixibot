@@ -9,7 +9,7 @@ const path = require('path');
 const zlib = require('zlib');
 const { promisify } = require('util');
 
-const { redactSensitive } = require('./redact');
+const { redactSensitive } = require('../bot/utils/redact');
 const { authHeaders, requestLicenseServer } = require('./license-server');
 
 const gzip = promisify(zlib.gzip);
@@ -79,11 +79,14 @@ async function buildDiagnosticBody(logsDir) {
  * Qué le pasó al envío, en categorías que la pantalla sabe explicar.
  * @returns {'offline'|'unauthorized'|'rate_limited'|'too_large'|'server'}
  */
+const FAILURE_KINDS = Object.freeze(['offline', 'unauthorized', 'rate_limited', 'too_large', 'storage', 'server']);
+
 function failureKind(result) {
     if (!result || result.networkError) return 'offline';
     if (result.status === 401 || result.status === 403) return 'unauthorized';
     if (result.status === 429) return 'rate_limited';
     if (result.status === 413) return 'too_large';
+    if (result.status === 507) return 'storage';
     return 'server';
 }
 
@@ -117,6 +120,7 @@ module.exports = {
     readRecentLog,
     encodeNote,
     buildDiagnosticBody,
+    FAILURE_KINDS,
     failureKind,
     sendDiagnostic
 };

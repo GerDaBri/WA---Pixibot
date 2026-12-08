@@ -36,6 +36,7 @@ const LAST_EVENT_TYPES = Object.freeze([
     'paused_restriction',
     'paused_failures',
     'paused_rate_limit',
+    'paused_session',
     'paused_user',
     'finished',
     'stopped'
@@ -247,6 +248,7 @@ function createEmptyStats() {
 /** Contadores de una campaña nueva. */
 function createCampaignCounters() {
     return {
+        untrackedCount: 0,
         failedCount: 0,
         skippedCount: 0,
         failedContacts: [],
@@ -282,12 +284,27 @@ function normalizeFailedContacts(list) {
 }
 
 /**
+ * Contactos procesados sin detalle de resultado: los que una versión anterior de
+ * la app pasó sin contar fallidos ni omitidos. No son enviados ni fallidos.
+ * Se calcula una sola vez, al restaurar un estado que no trae los contadores, y
+ * después se conserva tal cual.
+ */
+function untrackedFrom(source) {
+    if (Number.isInteger(source.untrackedCount) && source.untrackedCount >= 0) return source.untrackedCount;
+    if ('failedCount' in source || 'skippedCount' in source) return 0;
+    const config = source.config && typeof source.config === 'object' ? source.config : {};
+    const processed = nonNegativeInt(config.currentIndex) || nonNegativeInt(source.currentIndex);
+    return Math.max(0, processed - nonNegativeInt(source.sent));
+}
+
+/**
  * Contadores tomados de un estado persistido (electron-store). Lo que no tenga
  * la forma esperada vuelve a su valor inicial en lugar de romper la reanudación.
  */
 function restoreCampaignCounters(persisted) {
     const source = persisted && typeof persisted === 'object' ? persisted : {};
     return {
+        untrackedCount: untrackedFrom(source),
         failedCount: nonNegativeInt(source.failedCount),
         skippedCount: nonNegativeInt(source.skippedCount),
         failedContacts: normalizeFailedContacts(source.failedContacts),
