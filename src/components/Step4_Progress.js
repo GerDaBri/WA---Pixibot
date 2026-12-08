@@ -1,6 +1,5 @@
 import React, { useState, useEffect } from 'react';
 import {
-    ProgressBar,
     Button,
     Textarea,
     Accordion,
@@ -11,24 +10,59 @@ import {
     Label,
     Spinner,
     makeStyles,
+    mergeClasses,
     shorthands,
     Text,
+    Dialog,
+    DialogSurface,
+    DialogBody,
+    DialogTitle,
+    DialogContent,
+    DialogActions,
 } from '@fluentui/react-components';
 import {
     HourglassHalf20Regular,
     Settings20Regular,
     ArrowTrendingLines20Regular,
     Send20Regular,
-    ContactCardGroup20Regular,
+    ErrorCircle20Regular,
     PauseCircle20Regular,
     CheckmarkCircle48Filled,
+    Warning48Filled,
+    Prohibited24Filled,
+    ArrowDownload20Regular,
     Save20Regular,
     Clipboard20Regular,
     PlayCircle20Regular,
     AddCircle20Regular,
-    Phone20Regular,
     DismissCircle20Filled
 } from '@fluentui/react-icons';
+
+const ERROR_RED = '#dc3545';
+
+const numberFormat = new Intl.NumberFormat('es', { useGrouping: 'always' });
+
+function formatCount(value) {
+    return numberFormat.format(Number.isFinite(value) ? value : 0);
+}
+
+/** Tasa de éxito sobre lo procesado. Con fallos nunca muestra 100%. */
+function successRateText(sent, failed) {
+    const processed = sent + failed;
+    if (processed <= 0) return '—';
+    if (failed === 0) return '100%';
+    const rate = Math.min(99.9, Math.round((sent / processed) * 1000) / 10);
+    return `${rate.toLocaleString('es', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
+}
+
+/** «7 de diciembre a las 19:03» a partir del ISO guardado en el aviso. */
+function formatRestrictionSince(isoDate) {
+    const date = new Date(isoDate);
+    if (Number.isNaN(date.getTime())) return null;
+    const day = date.toLocaleDateString('es', { day: 'numeric', month: 'long' });
+    const time = date.toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit', hour12: false });
+    return `${day} a las ${time}`;
+}
 
 const useStyles = makeStyles({
     container: {
@@ -292,6 +326,117 @@ const useStyles = makeStyles({
         color: '#856404',
         lineHeight: '1.6',
     },
+    restrictionCard: {
+        backgroundColor: '#fdecea',
+        ...shorthands.border('2px', 'solid', '#f5c2c0'),
+        ...shorthands.borderRadius('var(--radius-xl)'),
+        ...shorthands.padding('var(--spacing-xl)', 'var(--spacing-2xl)'),
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 'var(--spacing-sm)',
+        animation: 'slideUp 0.4s ease',
+    },
+    restrictionTitle: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: 'var(--spacing-sm)',
+        ...shorthands.margin('0'),
+        fontSize: 'var(--font-size-lg)',
+        fontWeight: '700',
+        color: '#842029',
+    },
+    restrictionText: {
+        ...shorthands.margin('0'),
+        fontSize: 'var(--font-size-sm)',
+        lineHeight: '1.5',
+        color: '#58151c',
+    },
+    restrictionSteps: {
+        ...shorthands.margin('0'),
+        paddingLeft: '20px',
+        fontSize: 'var(--font-size-sm)',
+        lineHeight: '1.6',
+        color: '#58151c',
+    },
+    restrictionFootnote: {
+        ...shorthands.margin('var(--spacing-xs)', '0', '0'),
+        fontSize: 'var(--font-size-xs)',
+        color: '#842029',
+    },
+    failedValue: {
+        color: ERROR_RED,
+    },
+    progressTrack: {
+        display: 'flex',
+        height: '12px',
+        width: '100%',
+        backgroundColor: '#e9ecef',
+        ...shorthands.borderRadius('999px'),
+        ...shorthands.overflow('hidden'),
+    },
+    progressSent: {
+        height: '100%',
+        backgroundColor: 'var(--primary-color)',
+        transition: 'width 0.4s ease',
+    },
+    progressFailed: {
+        height: '100%',
+        backgroundColor: ERROR_RED,
+        transition: 'width 0.4s ease',
+    },
+    restrictionBadge: {
+        backgroundColor: '#fdecea',
+        color: '#842029',
+        ...shorthands.border('1px', 'solid', '#f5c2c0'),
+    },
+    finishedBannerMixed: {
+        backgroundColor: '#fff8e1',
+        ...shorthands.border('2px', 'solid', '#ffe08a'),
+    },
+    finishedTitleMixed: {
+        color: '#856404',
+    },
+    statsTableStacked: {
+        gridTemplateColumns: '1fr',
+        maxWidth: '360px',
+        marginLeft: 'auto',
+        marginRight: 'auto',
+    },
+    exportArea: {
+        marginTop: 'var(--spacing-lg)',
+        display: 'flex',
+        flexDirection: 'column',
+        alignItems: 'center',
+        gap: 'var(--spacing-sm)',
+    },
+    exportHint: {
+        fontSize: 'var(--font-size-xs)',
+        color: 'var(--text-color-secondary)',
+    },
+    dangerButton: {
+        backgroundColor: ERROR_RED,
+        color: 'white',
+        ...shorthands.borderColor(ERROR_RED),
+        '&:hover': {
+            backgroundColor: '#bb2d3b',
+            color: 'white',
+            ...shorthands.borderColor('#bb2d3b'),
+        },
+        '&:hover:active': {
+            backgroundColor: '#a52834',
+            color: 'white',
+        },
+    },
+    dialogText: {
+        ...shorthands.margin('0', '0', 'var(--spacing-sm)'),
+        fontSize: 'var(--font-size-sm)',
+        lineHeight: '1.5',
+    },
+    dialogNote: {
+        ...shorthands.margin('0'),
+        fontSize: 'var(--font-size-xs)',
+        color: 'var(--text-color-secondary)',
+    },
 });
 
 const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, sessionStatus, qrCodeData }) => {
@@ -300,6 +445,8 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
     const [openLogs, setOpenLogs] = useState('none');
     const [advancedConfig, setAdvancedConfig] = useState(null);
     const [isSaving, setIsSaving] = useState(false);
+    const [resumeConfirmOpen, setResumeConfirmOpen] = useState(false);
+    const [exportState, setExportState] = useState({ status: 'idle', result: null });
     const [countdownState, setCountdownState] = useState({
         isActive: false,
         remainingTime: 0,
@@ -428,16 +575,84 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
 
     const isPaused = campaign.status === 'paused';
     const isFinished = campaign.status === 'finished';
-    const isRunning = campaign.status === 'running';
     const currentIndex = campaign.config.currentIndex || 0;
     const total = campaign.total || 0;
+    const sentCount = campaign.sent || 0;
+    const failedCount = (campaign.failedCount || 0) + (campaign.skippedCount || 0);
     const remaining = Math.max(0, total - currentIndex);
     const progressPercent = total > 0 ? Math.round((currentIndex / total) * 100) : 0;
+    const failedWidth = total > 0 ? Math.min(100, (failedCount / total) * 100) : 0;
+    const sentWidth = total > 0 ? Math.max(0, Math.min(100 - failedWidth, ((currentIndex - failedCount) / total) * 100)) : 0;
+
+    const restriction = campaign.restriction && campaign.restriction.since ? campaign.restriction : null;
+    const showRestrictionNotice = isPaused && !!restriction;
+    const restrictionSince = restriction ? formatRestrictionSince(restriction.since) : null;
+    const rejections = restriction && restriction.rejections > 0 ? restriction.rejections : 0;
+
+    // Con el aviso de bloqueo a la vista, el de reconexión solo aparece si hay que escanear el QR.
+    const showQrReconnect = (sessionStatus === 'qr_received' || sessionStatus === 'initializing') && qrCodeData && !isFinished &&
+        !(showRestrictionNotice && sessionStatus !== 'qr_received');
+
+    const handleResumeClick = () => {
+        if (showRestrictionNotice) {
+            setResumeConfirmOpen(true);
+            return;
+        }
+        onResume(campaign.id);
+    };
+
+    const handleResumeAnyway = () => {
+        setResumeConfirmOpen(false);
+        onResume(campaign.id);
+    };
+
+    const handleExportFailed = async () => {
+        setExportState({ status: 'working', result: null });
+        try {
+            const result = await window.electronAPI.exportFailedContacts();
+            if (result && result.success) {
+                setExportState({ status: 'done', result });
+            } else if (result && result.reason === 'canceled') {
+                setExportState({ status: 'idle', result: null });
+            } else {
+                setExportState({ status: 'error', result });
+            }
+        } catch (error) {
+            console.error('Error exporting undelivered contacts:', error);
+            setExportState({ status: 'error', result: null });
+        }
+    };
+
+    const closeExportDialog = () => setExportState({ status: 'idle', result: null });
 
     return (
         <div className={styles.container}>
+            {showRestrictionNotice && (
+                <div className={styles.restrictionCard} role="alert">
+                    <h3 className={styles.restrictionTitle}>
+                        <Prohibited24Filled />
+                        WhatsApp está rechazando tus mensajes
+                    </h3>
+                    <p className={styles.restrictionText}>
+                        {restrictionSince ? `Desde el ${restrictionSince}, WhatsApp ` : 'WhatsApp '}
+                        {rejections > 0 ? (
+                            <>rechazó <b>{rejections === 1 ? '1 mensaje' : `${formatCount(rejections)} mensajes seguidos`}</b>.</>
+                        ) : 'rechaza tus mensajes.'}
+                        {' '}Suele pasar cuando WhatsApp restringe un número por envíos masivos. Pausamos la campaña para no gastar contactos.
+                    </p>
+                    <ol className={styles.restrictionSteps}>
+                        <li>Esperá entre 24 y 48 horas antes de reanudar.</li>
+                        <li>Desde tu teléfono, mandá un mensaje normal a un contacto conocido. Si no sale, el número sigue restringido.</li>
+                        <li>Al reanudar, subí el retraso entre mensajes en «Configuración Avanzada».</li>
+                    </ol>
+                    <p className={styles.restrictionFootnote}>
+                        Si reanudás y WhatsApp vuelve a rechazar el primer mensaje, la campaña se pausa de nuevo enseguida.
+                    </p>
+                </div>
+            )}
+
             {/* QR Code Reconnection Card - Show when disconnected and QR is available */}
-            {(sessionStatus === 'qr_received' || sessionStatus === 'initializing') && qrCodeData && !isFinished && (
+            {showQrReconnect && (
                 <div className={styles.qrReconnectCard}>
                     <div className={styles.qrReconnectHeader}>
                         <DismissCircle20Filled style={{ fontSize: '32px' }} />
@@ -473,7 +688,7 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
             )}
 
             {/* Finished Banner */}
-            {isFinished && (
+            {isFinished && failedCount === 0 && (
                 <div className={styles.finishedBanner}>
                     <div className={styles.successIcon}>
                         <CheckmarkCircle48Filled style={{ color: '#155724', fontSize: '64px' }} />
@@ -485,16 +700,53 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                     <div className={styles.statsTable}>
                         <div className={styles.statRow}>
                             <Text weight="semibold">Mensajes Enviados:</Text>
-                            <Text>{currentIndex} / {total}</Text>
+                            <Text>{formatCount(sentCount)} / {formatCount(total)}</Text>
                         </div>
                         <div className={styles.statRow}>
                             <Text weight="semibold">Tasa de Éxito:</Text>
-                            <Text style={{ color: '#155724', fontWeight: '600' }}>100%</Text>
+                            <Text style={{ color: '#155724', fontWeight: '600' }}>{successRateText(sentCount, failedCount)}</Text>
                         </div>
                     </div>
                 </div>
             )}
 
+            {isFinished && failedCount > 0 && (
+                <div className={mergeClasses(styles.finishedBanner, styles.finishedBannerMixed)}>
+                    <div className={styles.successIcon}>
+                        <Warning48Filled style={{ color: '#856404', fontSize: '64px' }} />
+                    </div>
+                    <div className={mergeClasses(styles.finishedTitle, styles.finishedTitleMixed)}>
+                        {campaign.config.campaignName || 'CAMPAÑA'} FINALIZADA
+                    </div>
+                    <Text size={400}>La campaña terminó, pero algunos mensajes no se pudieron enviar.</Text>
+                    <div className={mergeClasses(styles.statsTable, styles.statsTableStacked)}>
+                        <div className={styles.statRow}>
+                            <Text weight="semibold">Enviados:</Text>
+                            <Text>{formatCount(sentCount)}</Text>
+                        </div>
+                        <div className={styles.statRow}>
+                            <Text weight="semibold">Fallidos:</Text>
+                            <Text style={{ color: ERROR_RED, fontWeight: '600' }}>{formatCount(failedCount)}</Text>
+                        </div>
+                        <div className={styles.statRow}>
+                            <Text weight="semibold">Tasa de éxito:</Text>
+                            <Text style={{ fontWeight: '600' }}>{successRateText(sentCount, failedCount)}</Text>
+                        </div>
+                    </div>
+                    <div className={styles.exportArea}>
+                        <Button
+                            appearance="primary"
+                            icon={exportState.status === 'working' ? <Spinner size="tiny" /> : <ArrowDownload20Regular />}
+                            disabled={exportState.status === 'working'}
+                            onClick={handleExportFailed}
+                            className={styles.controlButton}
+                        >
+                            Exportar no entregados ({formatCount(failedCount)})
+                        </Button>
+                        <Text className={styles.exportHint}>Un Excel con los contactos y el motivo, listo para una campaña nueva.</Text>
+                    </div>
+                </div>
+            )}
 
             {/* Metrics Grid */}
             {!isFinished && (
@@ -504,17 +756,17 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                             <Send20Regular style={{ fontSize: '24px' }} />
                         </div>
                         <div className={styles.metricLabel}>Enviados</div>
-                        <div className={styles.metricValue}>{currentIndex}</div>
-                        <div className={styles.metricSubtext}>mensajes completados</div>
+                        <div className={styles.metricValue}>{formatCount(sentCount)}</div>
+                        <div className={styles.metricSubtext}>entregados a WhatsApp</div>
                     </div>
 
                     <div className={styles.metricCard}>
                         <div className={styles.metricIcon}>
-                            <ContactCardGroup20Regular style={{ fontSize: '24px' }} />
+                            <ErrorCircle20Regular style={{ fontSize: '24px', color: ERROR_RED }} />
                         </div>
-                        <div className={styles.metricLabel}>Total</div>
-                        <div className={styles.metricValue}>{total}</div>
-                        <div className={styles.metricSubtext}>contactos en campaña</div>
+                        <div className={styles.metricLabel}>Fallidos</div>
+                        <div className={mergeClasses(styles.metricValue, styles.failedValue)}>{formatCount(failedCount)}</div>
+                        <div className={styles.metricSubtext}>no se pudieron enviar</div>
                     </div>
 
                     <div className={styles.metricCard}>
@@ -522,7 +774,7 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                             <HourglassHalf20Regular style={{ fontSize: '24px' }} />
                         </div>
                         <div className={styles.metricLabel}>Restantes</div>
-                        <div className={styles.metricValue}>{remaining}</div>
+                        <div className={styles.metricValue}>{formatCount(remaining)}</div>
                         <div className={styles.metricSubtext}>pendientes de envío</div>
                     </div>
 
@@ -542,20 +794,29 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                 <div className={styles.progressSection}>
                     <div className={styles.progressHeader}>
                         <Text className={styles.progressText}>
-                            {currentIndex} de {total} mensajes enviados
+                            {formatCount(currentIndex)} de {formatCount(total)} contactos procesados
                         </Text>
-                        {getCountdownMessage() && (
-                            <div className={`${styles.countdownBadge} ${countdownState.type === 'pausing' ? styles.countdownPausing : styles.countdownSending}`}>
+                        {showRestrictionNotice ? (
+                            <div className={mergeClasses(styles.countdownBadge, styles.restrictionBadge)}>
+                                <Prohibited24Filled style={{ fontSize: '16px' }} /> Pausada por bloqueo de WhatsApp
+                            </div>
+                        ) : getCountdownMessage() && (
+                            <div className={mergeClasses(styles.countdownBadge, countdownState.type === 'pausing' ? styles.countdownPausing : styles.countdownSending)}>
                                 {getCountdownMessage()}
                             </div>
                         )}
                     </div>
-                    <ProgressBar
-                        value={currentIndex}
-                        max={total}
-                        thickness="large"
-                        shape="rounded"
-                    />
+                    <div
+                        className={styles.progressTrack}
+                        role="progressbar"
+                        aria-valuemin={0}
+                        aria-valuemax={total}
+                        aria-valuenow={currentIndex}
+                        aria-label={`${currentIndex} de ${total} contactos procesados, ${failedCount} fallidos`}
+                    >
+                        <div className={styles.progressSent} style={{ width: `${sentWidth}%` }} />
+                        <div className={styles.progressFailed} style={{ width: `${failedWidth}%` }} />
+                    </div>
                 </div>
             )}
 
@@ -576,7 +837,7 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                             </Button>
                             <Button
                                 appearance="primary"
-                                onClick={() => onResume(campaign.id)}
+                                onClick={handleResumeClick}
                                 disabled={!isPaused || sessionStatus !== 'ready'}
                                 className={styles.controlButton}
                                 icon={<PlayCircle20Regular />}
@@ -767,6 +1028,73 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                     </AccordionItem>
                 </Accordion>
             </div>
+
+            <Dialog open={resumeConfirmOpen} onOpenChange={(event, data) => setResumeConfirmOpen(data.open)}>
+                <DialogSurface>
+                    <DialogBody>
+                        <DialogTitle>¿Reanudar la campaña?</DialogTitle>
+                        <DialogContent>
+                            <p className={styles.dialogText}>
+                                WhatsApp rechazó tus últimos mensajes. Si el número sigue restringido, reanudar no los va a entregar y puede alargar la restricción.
+                            </p>
+                            <p className={styles.dialogText}>
+                                <b>Antes de seguir:</b> mandá un mensaje normal desde tu teléfono a un contacto conocido. Si salió bien, podés reanudar.
+                            </p>
+                            <p className={styles.dialogNote}>
+                                Si el primer mensaje vuelve a ser rechazado, la campaña se pausa de nuevo.
+                            </p>
+                        </DialogContent>
+                        <DialogActions>
+                            <Button appearance="secondary" onClick={() => setResumeConfirmOpen(false)}>
+                                Seguir en pausa
+                            </Button>
+                            <Button appearance="primary" className={styles.dangerButton} onClick={handleResumeAnyway}>
+                                Reanudar igual
+                            </Button>
+                        </DialogActions>
+                    </DialogBody>
+                </DialogSurface>
+            </Dialog>
+
+            <Dialog open={exportState.status === 'done' || exportState.status === 'error'} onOpenChange={(event, data) => { if (!data.open) closeExportDialog(); }}>
+                <DialogSurface>
+                    <DialogBody>
+                        {exportState.status === 'done' && exportState.result ? (
+                            <>
+                                <DialogTitle>No entregados exportados</DialogTitle>
+                                <DialogContent>
+                                    <p className={styles.dialogText}>
+                                        Se guardó <b>{exportState.result.fileName}</b> en la carpeta <b>{exportState.result.folder}</b>:{' '}
+                                        {exportState.result.count === 1 ? '1 contacto' : `${formatCount(exportState.result.count)} contactos`}
+                                        {exportState.result.fullColumns
+                                            ? ', con las columnas de tu Excel original más «Motivo».'
+                                            : ', con el número y el motivo. El Excel original de la campaña ya no estaba disponible.'}
+                                    </p>
+                                    {Array.isArray(exportState.result.reasons) && exportState.result.reasons.length > 0 && (
+                                        <p className={styles.dialogNote}>
+                                            Motivos: {exportState.result.reasons.map(r => `«${r.motivo}» (${formatCount(r.count)})`).join(', ')}.
+                                        </p>
+                                    )}
+                                </DialogContent>
+                            </>
+                        ) : (
+                            <>
+                                <DialogTitle>No se pudo exportar</DialogTitle>
+                                <DialogContent>
+                                    <p className={styles.dialogText}>
+                                        {exportState.result && exportState.result.reason === 'empty'
+                                            ? 'Esta campaña no tiene contactos no entregados para exportar.'
+                                            : 'No pudimos guardar el archivo. Probá de nuevo o elegí otra carpeta.'}
+                                    </p>
+                                </DialogContent>
+                            </>
+                        )}
+                        <DialogActions>
+                            <Button appearance="primary" onClick={closeExportDialog}>Listo</Button>
+                        </DialogActions>
+                    </DialogBody>
+                </DialogSurface>
+            </Dialog>
         </div>
     );
 };

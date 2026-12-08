@@ -36,6 +36,10 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getFirstExcelRow: () => ipcRenderer.invoke('get-first-excel-row'),
     getClientStatus: () => ipcRenderer.invoke('get-client-status'),
 
+    // Diagnóstico de envíos
+    exportFailedContacts: () => ipcRenderer.invoke('export-failed-contacts'),
+    sendDiagnostic: (note) => ipcRenderer.invoke('send-diagnostic', note),
+
     // Event listeners
     on: (channel, callback) => {
         const subscription = (event, ...args) => callback(...args);

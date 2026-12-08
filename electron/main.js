@@ -9,7 +9,15 @@ const qrcode = require('qrcode');
 const Store = require('electron-store').default;
 const winston = require('winston');
 const config = require('./config');
+const packageInfo = require('../package.json');
 const whatsappLogic = require('../bot/whatsapp-logic');
+const { createCampaignPersistence, withoutFailedList } = require('./campaign-persistence');
+const { createReportSender } = require('./send-reports');
+const { brandFromPackageName, normalizeAppVersion } = require('./app-identity');
+const { authHeaders, requestLicenseServer, isRenewedToken } = require('./license-server');
+const { sendDiagnostic } = require('./diagnostics');
+const { readOriginalRows, buildFailedWorkbook, workbookToBuffer, defaultExportFileName } = require('./failed-export');
+const { redactTokens, TOKEN_PLACEHOLDER } = require('./redact');
 
 // FASE 8: Importar nuevo sistema de logging
 const { initializeLogging, createLogger, createAppLogFileTransport } = require('../bot/utils/logger');
@@ -181,6 +189,59 @@ if (!gotTheLock) {
     });
     whatsappLogic.setLogger(logger);
 
+    // La lista de no entregados vive en su propio archivo: electron-store reescribe el
+    // archivo entero en cada cambio y el estado de la campaña se guarda por contacto.
+    const failedListStore = new Store({ name: 'campaign-failed-contacts' });
+    const campaignPersistence = createCampaignPersistence({ campaignStore: store, failedStore: failedListStore });
+
+    const APP_BRAND = brandFromPackageName(packageInfo.name);
+    const APP_VERSION = normalizeAppVersion(app.getVersion());
+
+    function readServerAuth() {
+        const licenseStore = new Store({ name: 'license-data' });
+        return {
+            token: licenseStore.get('auth_token') || null,
+            deviceId: licenseStore.get('device_unique_id') || null
+        };
+    }
+
+    const reportSender = createReportSender({
+        store: new Store({ name: 'send-reports' }),
+        brand: APP_BRAND,
+        appVersion: APP_VERSION,
+        log: {
+            info: (message) => logger.info(message),
+            warn: (message) => logger.warn(message)
+        },
+        send: async (payload) => {
+            const { token, deviceId } = readServerAuth();
+            if (!token) return { status: 0, body: null };
+            return requestLicenseServer({
+                serverUrl: config.serverUrl,
+                path: '/report',
+                headers: { ...authHeaders({ token, deviceId }), 'Content-Type': 'application/json' },
+                body: Buffer.from(JSON.stringify(payload), 'utf8'),
+                timeoutMs: 15000
+            });
+        }
+    });
+
+    function handleCampaignProgress(progress) {
+        if (progress && progress.id) campaignPersistence.onProgress(progress);
+        reportSender.onCampaignUpdate(progress);
+        if (mainWindow) {
+            mainWindow.webContents.send('campaign-update', withoutFailedList(progress));
+        }
+        if (progress && (progress.status === 'finished' || progress.status === 'stopped')) {
+            allowSystemSleep(`Campaign ${progress.status}`);
+        }
+    }
+
+    function redactTokenField(response) {
+        if (!response || typeof response !== 'object' || !('token' in response)) return response;
+        return { ...response, token: TOKEN_PLACEHOLDER };
+    }
+
     // The persisted campaign carries the list of undelivered contacts (up to 20.000);
     // logging it whole would flood app.log and the activity panel.
     function summarizeCampaignForLog(campaign) {
@@ -195,6 +256,26 @@ if (!gotTheLock) {
             skippedCount: campaign.skippedCount,
             restriction: campaign.restriction ?? null,
             lastEvent: campaign.lastEvent ?? null
+        };
+    }
+
+    // app.log viaja en el diagnóstico, y la ventana le promete al cliente que el texto de sus mensajes no va.
+    function summarizeConfigForLog(config) {
+        if (!config || typeof config !== 'object') return config;
+        return {
+            campaignName: config.campaignName,
+            messageType: config.messageType,
+            messageLength: typeof config.message === 'string' ? config.message.length : 0,
+            hasMedia: Boolean(config.mediaPath),
+            pausaCada: config.pausaCada,
+            pausaMinima: config.pausaMinima,
+            pausaMaxima: config.pausaMaxima,
+            sendDelay: config.sendDelay,
+            maxRetries: config.maxRetries,
+            timeout: config.timeout,
+            supervisorCount: Array.isArray(config.supervisorNumbers) ? config.supervisorNumbers.length : 0,
+            currentIndex: config.currentIndex,
+            countryCode: config.countryCode
         };
     }
 
@@ -243,9 +324,7 @@ if (!gotTheLock) {
                 }
 
                 const campaign = whatsappLogic.getCampaignStatus();
-                if (campaign.id && campaign.status !== 'inactive') {
-                    // Persist the final state before quitting
-                    store.set('campaign', campaign);
+                if (campaignPersistence.saveFull(campaign)) {
                     logToRenderer('info', 'main.js: Persisted campaign state on exit.', summarizeCampaignForLog(campaign));
                 }
                 //await whatsappLogic.destroyClientInstance();
@@ -377,8 +456,7 @@ if (!gotTheLock) {
             },
             (reason) => {
                 const campaign = whatsappLogic.getCampaignStatus();
-                if (campaign.id && campaign.status !== 'inactive') {
-                    store.set('campaign', campaign);
+                if (campaignPersistence.saveFull(campaign)) {
                     logToRenderer('info', 'main.js: Persisted campaign state on disconnect.', summarizeCampaignForLog(campaign));
                 }
                 if (mainWindow) mainWindow.webContents.send('disconnected', reason);
@@ -388,17 +466,12 @@ if (!gotTheLock) {
         );
 
         // --- Robust Campaign Resumption on Startup ---
-        const storedCampaign = store.get('campaign');
+        const storedCampaign = campaignPersistence.loadStored();
         if (storedCampaign && (storedCampaign.status === 'running' || storedCampaign.status === 'paused')) {
             const cfg = storedCampaign.config;
             if (cfg && typeof cfg.pausaCada !== 'undefined' && typeof cfg.excelPath === 'string' && cfg.excelPath.length > 0) {
                 logToRenderer('info', 'main.js: Detected a valid persisted campaign on startup.', summarizeCampaignForLog(storedCampaign));
-                whatsappLogic.restartSendingFromState(storedCampaign, (progress) => {
-                    if (progress && progress.id) store.set('campaign', progress);
-                    if (mainWindow) {
-                        mainWindow.webContents.send('campaign-update', progress);
-                    }
-                }, logToRenderer, (countdownData) => {
+                whatsappLogic.restartSendingFromState(storedCampaign, handleCampaignProgress, logToRenderer, (countdownData) => {
                     // Send countdown updates to renderer
                     // console.log('main.js: Received countdown update from whatsapp-logic:', countdownData);
                     if (mainWindow) {
@@ -410,14 +483,20 @@ if (!gotTheLock) {
                 });
             } else {
                 logToRenderer('info', 'main.js: Detected corrupt or incomplete campaign state. Clearing state.');
-                store.set('campaign', null);
+                campaignPersistence.clear();
             }
         } else if (storedCampaign && (storedCampaign.status === 'stopped' || storedCampaign.status === 'finished')) {
             // A campaign the user explicitly stopped (or that already finished) must NOT be
             // auto-resumed — that would re-send messages. Clear the persisted state instead.
             logToRenderer('info', `main.js: Persisted campaign was '${storedCampaign.status}'; not resuming, clearing state.`);
-            store.set('campaign', null);
+            campaignPersistence.clear();
         }
+
+        // Resúmenes de envío: el «periodic» de cada 30 minutos se mira una vez por minuto,
+        // y lo que quedó en cola de la sesión anterior sale al rato de abrir la app.
+        const reportTick = setInterval(() => reportSender.onTick(whatsappLogic.getCampaignStatus()), 60 * 1000);
+        reportTick.unref();
+        setTimeout(() => { void reportSender.flush(); }, 30 * 1000).unref();
 
         protocol.handle('app', (request) => {
             const urlPath = request.url.slice('app://'.length);
@@ -525,12 +604,12 @@ if (!gotTheLock) {
 
     // Query the true status from whatsapp-logic
     ipcMain.handle('get-campaign-status', () => {
-        return whatsappLogic.getCampaignStatus();
+        return withoutFailedList(whatsappLogic.getCampaignStatus());
     });
 
     // Save campaign configuration before starting
     ipcMain.handle('save-campaign-config', (event, config) => {
-        logToRenderer('info', 'main.js: Saving campaign config.', config);
+        logToRenderer('info', 'main.js: Saving campaign config.', summarizeConfigForLog(config));
         const campaignToStore = {
             id: `campaign-${Date.now()}`,
             status: 'inactive',
@@ -538,18 +617,19 @@ if (!gotTheLock) {
             sent: 0,
             total: 0
         };
-        store.set('campaign', campaignToStore);
+        campaignPersistence.saveCampaign(campaignToStore);
+        campaignPersistence.clearFailedList();
         return campaignToStore;
     });
 
     // Update a paused campaign's configuration
     ipcMain.handle('update-campaign-config', (event, newConfig) => {
-        logToRenderer(`main.js: update-campaign-config called with new config:`, newConfig);
+        logToRenderer(`main.js: update-campaign-config called with new config:`, summarizeConfigForLog(newConfig));
         try {
             const updatedCampaign = whatsappLogic.updateActiveCampaignConfig(newConfig);
             if (updatedCampaign) {
-                store.set('campaign', updatedCampaign);
-                return { success: true, campaign: updatedCampaign };
+                campaignPersistence.onProgress(updatedCampaign);
+                return { success: true, campaign: withoutFailedList(updatedCampaign) };
             } else {
                 return { success: false, error: 'Cannot update config - campaign not paused' };
             }
@@ -592,8 +672,7 @@ if (!gotTheLock) {
             },
             (reason) => {
                 const campaign = whatsappLogic.getCampaignStatus();
-                if (campaign.id && campaign.status !== 'inactive') {
-                    store.set('campaign', campaign);
+                if (campaignPersistence.saveFull(campaign)) {
                     logToRenderer('info', 'main.js: Persisted campaign state on disconnect.', summarizeCampaignForLog(campaign));
                 }
                 if (mainWindow) mainWindow.webContents.send('disconnected', reason);
@@ -605,22 +684,12 @@ if (!gotTheLock) {
 
     // Start a new campaign
     ipcMain.handle('start-sending', (event, config) => {
-        logToRenderer('info', 'main.js: start-sending IPC called with config:', config);
+        logToRenderer('info', 'main.js: start-sending IPC called with config:', summarizeConfigForLog(config));
         try {
             // NUEVO: Prevenir sleep del sistema durante campaña
             preventSystemSleep('Campaign started');
 
-            whatsappLogic.startSending(config, (progress) => {
-                if (progress && progress.id) store.set('campaign', progress);
-                if (mainWindow) {
-                    mainWindow.webContents.send('campaign-update', progress);
-                }
-
-                // NUEVO: Verificar si campaña terminó para permitir sleep
-                if (progress.status === 'finished' || progress.status === 'stopped') {
-                    allowSystemSleep(`Campaign ${progress.status}`);
-                }
-            }, logToRenderer, 0, null, (countdownData) => {
+            whatsappLogic.startSending(config, handleCampaignProgress, logToRenderer, 0, null, (countdownData) => {
                 // Send countdown updates to renderer
                 if (mainWindow) {
                     mainWindow.webContents.send('countdown-update', countdownData);
@@ -669,11 +738,11 @@ if (!gotTheLock) {
             whatsappLogic.stopSending(currentCampaign.id, 'new_campaign');
         }
         whatsappLogic.clearCampaign();
-        store.set('campaign', null);
+        campaignPersistence.clear();
         logToRenderer('info', 'main.js: Persisted campaign store cleared.');
         // NUEVO: Permitir sleep cuando campaña se limpia
         allowSystemSleep('Campaign cleared');
-        return whatsappLogic.getCampaignStatus();
+        return withoutFailedList(whatsappLogic.getCampaignStatus());
     });
 
     // Logout and clear session
@@ -711,8 +780,7 @@ if (!gotTheLock) {
                 },
                 (reason) => {
                     const campaign = whatsappLogic.getCampaignStatus();
-                    if (campaign.id && campaign.status !== 'inactive') {
-                        store.set('campaign', campaign);
+                    if (campaignPersistence.saveFull(campaign)) {
                         logToRenderer('info', 'main.js: Persisted campaign state on disconnect.', summarizeCampaignForLog(campaign));
                     }
                     if (mainWindow) mainWindow.webContents.send('disconnected', reason);
@@ -832,7 +900,7 @@ if (!gotTheLock) {
 
                                 if (!response.license) {
                                     logToRenderer('info', 'main.js: Login failed - no license data in response');
-                                    logToRenderer('info', 'main.js: Full response object:', response);
+                                    logToRenderer('info', 'main.js: Full response object:', redactTokenField(response));
                                     resolve({
                                         success: false,
                                         error: 'No license data received from server',
@@ -1028,7 +1096,7 @@ if (!gotTheLock) {
                             logToRenderer('info', `main.js: DIAGNOSTIC - Content-Type: ${res.headers['content-type']}`);
                             logToRenderer('info', `main.js: DIAGNOSTIC - Response data length: ${data.length} bytes`);
                             logToRenderer('info', `main.js: DIAGNOSTIC - Response headers:`, res.headers);
-                            logToRenderer('info', `main.js: DIAGNOSTIC - Response data preview (first 200 chars): ${data.substring(0, 200)}`);
+                            logToRenderer('info', `main.js: DIAGNOSTIC - Response data preview (first 200 chars): ${redactTokens(data).substring(0, 200)}`);
 
                             // Check if response looks like HTML error page
                             const isHtmlResponse = data.trim().startsWith('<') && data.includes('</html>');
@@ -1057,6 +1125,12 @@ if (!gotTheLock) {
 
                             try {
                                 const response = JSON.parse(data);
+
+                                // Rotación de la clave del servidor: si trae un token nuevo, reemplaza al guardado.
+                                if (res.statusCode === 200 && isRenewedToken(token, response)) {
+                                    licenseStore.set('auth_token', response.token);
+                                    logToRenderer('info', 'main.js: License server issued a renewed token; stored it in place of the previous one');
+                                }
 
                                 // DIAGNOSTIC LOGGING - Validate parsed response structure
                                 logToRenderer('info', `main.js: DIAGNOSTIC - Parsed response keys: ${Object.keys(response || {}).join(', ')}`);
@@ -1142,7 +1216,7 @@ if (!gotTheLock) {
                                     logToRenderer('error', `main.js: DIAGNOSTIC - Status code: ${res.statusCode} (expected: 200)`);
                                     logToRenderer('error', `main.js: DIAGNOSTIC - Response.valid: ${response?.valid} (expected: true)`);
                                     logToRenderer('error', `main.js: DIAGNOSTIC - Response.license exists: ${!!response?.license} (expected: true)`);
-                                    logToRenderer('error', `main.js: DIAGNOSTIC - Full response object:`, response);
+                                    logToRenderer('error', `main.js: DIAGNOSTIC - Full response object:`, redactTokenField(response));
 
                                     // Additional diagnostics for common issues
                                     if (res.statusCode !== 200) {
@@ -1177,7 +1251,7 @@ if (!gotTheLock) {
                                 // DIAGNOSTIC LOGGING - JSON parsing errors
                                 logToRenderer('error', `main.js: DIAGNOSTIC - JSON parsing failed. This is likely the root cause of server_invalid!`);
                                 logToRenderer('error', `main.js: DIAGNOSTIC - Parse error: ${e.message}`);
-                                logToRenderer('error', `main.js: DIAGNOSTIC - Raw data that failed to parse (first 500 chars): ${data.substring(0, 500)}`);
+                                logToRenderer('error', `main.js: DIAGNOSTIC - Raw data that failed to parse (first 500 chars): ${redactTokens(data).substring(0, 500)}`);
                                 logToRenderer('error', `main.js: DIAGNOSTIC - Data length: ${data.length}, Content-Type: ${res.headers['content-type']}`);
 
                                 // Check if it's HTML error response
@@ -1476,6 +1550,77 @@ if (!gotTheLock) {
         return whatsappLogic.getClientStatus();
     });
 
+    // Excel de no entregados: la lista se pide solo acá, no viaja en los avisos de progreso.
+    ipcMain.handle('export-failed-contacts', async () => {
+        try {
+            const campaign = whatsappLogic.getCampaignStatus();
+            const failedContacts = Array.isArray(campaign.failedContacts) ? campaign.failedContacts : [];
+            if (!campaign.id || failedContacts.length === 0) {
+                return { success: false, reason: 'empty' };
+            }
+
+            const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+                title: 'Guardar no entregados',
+                defaultPath: path.join(app.getPath('downloads'), defaultExportFileName(campaign.config?.campaignName)),
+                filters: [{ name: 'Excel', extensions: ['xlsx'] }]
+            });
+            if (canceled || !filePath) return { success: false, reason: 'canceled' };
+
+            const original = readOriginalRows(campaign.config?.excelPath);
+            const { workbook, count, reasons, fullColumns } = buildFailedWorkbook({
+                original,
+                failedContacts,
+                total: campaign.total
+            });
+            await fs.writeFile(filePath, workbookToBuffer(workbook));
+            logToRenderer('info', `main.js: Exported ${count} undelivered contacts (all original columns: ${fullColumns})`);
+            return {
+                success: true,
+                count,
+                reasons,
+                fullColumns,
+                fileName: path.basename(filePath),
+                folder: path.basename(path.dirname(filePath))
+            };
+        } catch (error) {
+            logToRenderer('error', 'main.js: Failed to export undelivered contacts:', error.message);
+            return { success: false, reason: 'error' };
+        }
+    });
+
+    // Diagnóstico para soporte: el final del registro con los datos personales tapados.
+    let diagnosticInFlight = false;
+    ipcMain.handle('send-diagnostic', async (event, note) => {
+        if (diagnosticInFlight) return { success: false, kind: 'busy' };
+        if (note !== undefined && note !== null && typeof note !== 'string') {
+            return { success: false, kind: 'server' };
+        }
+        diagnosticInFlight = true;
+        try {
+            const { token, deviceId } = readServerAuth();
+            const result = await sendDiagnostic({
+                serverUrl: config.serverUrl,
+                token,
+                deviceId,
+                brand: APP_BRAND,
+                appVersion: APP_VERSION,
+                logsDir: LOGS_DIR,
+                note: typeof note === 'string' ? note.slice(0, 2000) : ''
+            });
+            if (result.success) {
+                logger.info(`main.js: Diagnostic sent, reference ${result.code}`);
+            } else {
+                logger.warn(`main.js: Diagnostic not sent (${result.kind}${result.status ? `, status ${result.status}` : ''})`);
+            }
+            return result;
+        } catch (error) {
+            logger.warn(`main.js: Diagnostic could not be prepared: ${error.message}`);
+            return { success: false, kind: 'server' };
+        } finally {
+            diagnosticInFlight = false;
+        }
+    });
+
     // Handler for log messages from renderer
     ipcMain.on('log-message', (event, message) => {
         logToRenderer('info', message);
@@ -1484,8 +1629,7 @@ if (!gotTheLock) {
     // Handler for forcing the app to quit without confirmation
     ipcMain.handle('forceQuitApp', () => {
         const campaign = whatsappLogic.getCampaignStatus();
-        if (campaign.id && campaign.status !== 'inactive') {
-            store.set('campaign', campaign);
+        if (campaignPersistence.saveFull(campaign)) {
             logToRenderer('info', 'main.js: Persisted campaign state on force quit.', summarizeCampaignForLog(campaign));
         }
         app.isQuitting = true;

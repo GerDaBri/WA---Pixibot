@@ -2,6 +2,8 @@ import React, { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { FluentProvider, webLightTheme, Spinner, Text, Dialog, DialogTrigger, DialogSurface, DialogTitle, DialogBody, DialogActions, Button } from '@fluentui/react-components';
 import UpdateNotification from './components/UpdateNotification';
 import Sidebar from './components/Sidebar';
+import DiagnosticDialog from './components/DiagnosticDialog';
+import { Warning16Regular } from '@fluentui/react-icons';
 
 // Lazy load step components
 const Step0_Login = lazy(() => import('./components/Step0_Login'));
@@ -711,6 +713,8 @@ function App() {
                         </div>
 
                         {licenseStatus && currentStep > 0 && (
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <DiagnosticDialog triggerStyle={{ fontSize: '14px' }} />
                             <Dialog>
                                 <DialogTrigger disableButtonEnhancement>
                                     <Button
@@ -774,8 +778,8 @@ function App() {
                                                 </span>
                                             </p>
                                             {licenseDetails.is_expired && (
-                                                <p style={{ margin: '8px 0', fontSize: '14px', color: '#d13438', fontWeight: '500' }}>
-                                                    ⚠️ Esta licencia ha expirado
+                                                <p style={{ margin: '8px 0', fontSize: '14px', color: '#d13438', fontWeight: '500', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                                                    <Warning16Regular /> Esta licencia ha expirado
                                                 </p>
                                             )}
                                         </div>
@@ -818,6 +822,7 @@ function App() {
                                 </DialogActions>
                             </DialogSurface>
                         </Dialog>
+                            </div>
                     )}
                     </header>
 
