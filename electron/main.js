@@ -132,8 +132,9 @@ function calculateDaysRemaining(endDate, currentDate = new Date()) {
 // Con «--modo-prueba» (o PIXIBOT_MODO_PRUEBA=1 en desarrollo) la app usa un WhatsApp falso
 // y su propia carpeta de datos, así nunca toca la sesión ni la campaña reales. Va antes
 // del bloqueo de instancia única, que depende de la carpeta de datos.
-const TEST_MODE = process.argv.includes('--modo-prueba') ||
-    (!app.isPackaged && process.env.PIXIBOT_MODO_PRUEBA === '1');
+const TEST_MODE = !app.isPackaged && (
+    process.argv.includes('--modo-prueba') || process.env.PIXIBOT_MODO_PRUEBA === '1'
+);
 if (TEST_MODE) {
     const realUserData = app.getPath('userData');
     app.setPath('userData', `${realUserData}-prueba`);
@@ -877,6 +878,9 @@ if (!gotTheLock) {
 
     // Login user with server
     ipcMain.handle('login-user', async (event, email, password) => {
+        if (TEST_MODE) {
+            return { success: true, plan_name: 'Prueba', days_remaining: 999, status: 'active' };
+        }
         try {
             // Validate inputs before building the request (defense-in-depth against a
             // compromised renderer and oversized payloads).
@@ -1063,6 +1067,9 @@ if (!gotTheLock) {
 
     // Check license status
     ipcMain.handle('check-license-status', async () => {
+        if (TEST_MODE) {
+            return { valid: true, plan_name: 'Prueba', days_remaining: 999, status: 'active' };
+        }
         try {
             const licenseStore = new Store({ name: 'license-data' });
             const token = licenseStore.get('auth_token');
