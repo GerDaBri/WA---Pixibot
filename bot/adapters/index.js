@@ -1,29 +1,30 @@
 /**
  * WhatsApp Adapter Factory
  *
- * Factory module for creating WhatsApp adapters.
- * Currently supports Baileys adapter (default).
+ * 'baileys' es el WhatsApp real; 'prueba' es el número de prueba, que no se conecta a nada.
  */
 
 const BaileysAdapter = require('./baileys-adapter');
+const { TestAdapter } = require('./test-adapter');
 
-// Available adapter types
 const ADAPTER_TYPES = {
-    BAILEYS: 'baileys'
+    BAILEYS: 'baileys',
+    PRUEBA: 'prueba'
 };
 
-// Default adapter
 const DEFAULT_ADAPTER = ADAPTER_TYPES.BAILEYS;
 
 /**
- * Create a WhatsApp adapter instance
- * @param {string} type - Adapter type ('baileys')
- * @returns {BaseWhatsAppAdapter} - Adapter instance
+ * @param {string} type - 'baileys' o 'prueba'
+ * @param {object} [options] - para 'prueba': { scenario, timeScale }
  */
-function createAdapter(type = DEFAULT_ADAPTER) {
-    switch (type.toLowerCase()) {
+function createAdapter(type = DEFAULT_ADAPTER, options = {}) {
+    switch (String(type).toLowerCase()) {
         case ADAPTER_TYPES.BAILEYS:
             return new BaileysAdapter();
+
+        case ADAPTER_TYPES.PRUEBA:
+            return new TestAdapter(options);
 
         default:
             console.warn(`Unknown adapter type: ${type}, falling back to default (${DEFAULT_ADAPTER})`);
@@ -31,18 +32,10 @@ function createAdapter(type = DEFAULT_ADAPTER) {
     }
 }
 
-/**
- * Get the default adapter type
- * @returns {string}
- */
 function getDefaultAdapterType() {
     return DEFAULT_ADAPTER;
 }
 
-/**
- * Get all available adapter types
- * @returns {object}
- */
 function getAdapterTypes() {
     return { ...ADAPTER_TYPES };
 }
@@ -52,7 +45,6 @@ module.exports = {
     getDefaultAdapterType,
     getAdapterTypes,
     ADAPTER_TYPES,
-
-    // Direct class exports for convenience
-    BaileysAdapter
+    BaileysAdapter,
+    TestAdapter
 };

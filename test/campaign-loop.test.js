@@ -9,8 +9,8 @@ const XLSX = require('xlsx');
 const logic = require('../bot/whatsapp-logic');
 const { ERROR_CLASS_LIST, RESTRICTION_STREAK_TO_PAUSE } = require('../bot/utils/send-errors');
 
-const RESTRICTION_PAUSE_MESSAGE = 'WhatsApp está rechazando los mensajes (3 seguidos). La campaña se pausó para no gastar contactos. Esperá entre 24 y 48 horas y comprobá desde el teléfono que podés enviar un mensaje normal antes de reanudar.';
-const RESTRICTION_AGAIN_MESSAGE = 'WhatsApp volvió a rechazar el mensaje. La campaña sigue pausada.';
+const RESTRICTION_PAUSE_MESSAGE = `Campaña pausada: no se pudieron entregar ${RESTRICTION_STREAK_TO_PAUSE} mensajes seguidos. Revisá si WhatsApp restringió o bloqueó tu número; si no, puede que esos números no tengan WhatsApp.`;
+const RESTRICTION_AGAIN_MESSAGE = 'El primer mensaje tampoco se entregó. La campaña sigue pausada.';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pixibot-test-'));
 const silenced = {};
@@ -334,7 +334,7 @@ function expectedFor(outcomes) {
                 break;
             case 'timeout':
                 expected.failedCount++; expected.errorCounts.timeout++;
-                expected.motivos.push([index, 'Tiempo de espera agotado']); break;
+                expected.motivos.push([index, 'Sin confirmación de WhatsApp']); break;
             case 'other':
                 expected.failedCount++; expected.errorCounts.other++;
                 expected.motivos.push([index, 'Otro error']); break;
@@ -439,7 +439,7 @@ test('multimedia que falla al subir se cuenta como fallido con su motivo', async
     assert.equal(status.status, 'finished');
     assert.equal(status.failedCount, 1);
     assert.equal(status.stats.errorCounts.media, 1);
-    assert.deepEqual(status.failedContacts, [{ index: 0, numero: numberFor(0), motivo: 'Error al subir el archivo' }]);
+    assert.deepEqual(status.failedContacts, [{ index: 0, numero: numberFor(0), motivo: 'No se confirmó el envío del archivo adjunto' }]);
 });
 
 test('pausa del usuario y detención quedan en lastEvent', async () => {
@@ -571,4 +571,569 @@ test('los textos del Registro de Actividad no llevan emojis', async () => {
     const emoji = /[\u{1F000}-\u{1FFFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE0F}\u{23E9}-\u{23FF}]/u;
     assert.ok(logs.length > 5);
     for (const line of logs) assert.ok(!emoji.test(line), line);
+});
+
+// ----------------------------------------------------------------------------
+// Duplicados: un envío sin confirmación no se repite
+// ----------------------------------------------------------------------------
+
+test('un texto sin confirmación de WhatsApp no se reintenta; caso contrario, un error común sí', async () => {
+    const unconfirmed = await runCampaign([['timeout'], ['ok']], { config: { maxRetries: 3 } });
+    assert.equal(unconfirmed.fake.calls.get(numberFor(0)), 1);
+    assert.deepEqual(unconfirmed.status.failedContacts, [{ index: 0, numero: numberFor(0), motivo: 'Sin confirmación de WhatsApp' }]);
+    assert.equal(unconfirmed.status.sent, 1);
+
+    const common = await runCampaign([['other', 'other', 'ok']], { config: { maxRetries: 3 } });
+    assert.equal(common.fake.calls.get(numberFor(0)), 3);
+    assert.equal(common.status.sent, 1);
+});
+
+test('mientras un envío está en curso queda anotado, y se borra al saber el resultado', async () => {
+    logic.clearCampaign();
+    const contacts = buildContacts([['hold:ok'], ['ok']]);
+    const fake = createFakeAdapter(contacts);
+    logic.setAdapterForTesting(fake);
+    const seen = [];
+    const running = logic.startSending({ ...BASE_CONFIG, excelPath: writeExcel(contacts) }, (p) => seen.push(p.pendingSend), () => {}, 0, null, null);
+    const deadline = Date.now() + 5000;
+    while (!fake.pending.has(numberFor(0)) && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 2));
+    }
+    assert.deepEqual(logic.getCampaignStatus().pendingSend, { index: 0, numero: numberFor(0) });
+    fake.pending.get(numberFor(0))();
+    await running;
+    assert.equal(logic.getCampaignStatus().pendingSend, null);
+    assert.ok(seen.some(p => p && p.index === 0), 'se guardó antes de enviar');
+});
+
+test('clase: al reabrir con un envío en curso, ese contacto no se reenvía; en los demás estados se envía normal', async () => {
+    const cases = [
+        ['en curso en el contacto actual', { index: 1, numero: numberFor(1) }, true],
+        ['sin envío en curso', null, false],
+        ['anotado de otro contacto', { index: 0, numero: numberFor(0) }, false],
+        ['anotado con formato inválido', { index: 'x' }, false]
+    ];
+    for (const [name, pendingSend, skipsContact] of cases) {
+        const first = await runCampaign([['ok'], ['ok'], ['ok']], { resumeUntilDone: false });
+        const persisted = JSON.parse(JSON.stringify({ ...first.status, status: 'paused', currentIndex: 1, sent: 1, failedContacts: [], pendingSend }));
+        persisted.config.currentIndex = 1;
+        logic.clearCampaign();
+
+        const contacts = buildContacts([['ok'], ['ok'], ['ok']]);
+        const fake = createFakeAdapter(contacts);
+        logic.setAdapterForTesting(fake);
+        const logs = [];
+        logic.restartSendingFromState(persisted, () => {}, (m) => logs.push(m));
+        const restored = logic.getCampaignStatus();
+        assert.equal(restored.pendingSend, null, name);
+        logic.resumeSending(restored.id);
+        assert.equal(await waitUntilSettled(), 'finished', name);
+
+        const after = logic.getCampaignStatus();
+        assert.equal(processedOf(after), 3, name);
+        if (skipsContact) {
+            assert.equal(fake.calls.get(numberFor(1)), undefined, `${name}: no se reenvía`);
+            assert.equal(after.failedCount, 1, name);
+            assert.deepEqual(after.failedContacts, [{ index: 1, numero: numberFor(1), motivo: 'Sin confirmación: revisalo en el teléfono' }], name);
+            assert.ok(logs.some(l => l.includes('No se reenvía')), name);
+        } else {
+            assert.equal(fake.calls.get(numberFor(1)), 1, `${name}: se envía`);
+            assert.equal(after.failedCount, 0, name);
+            assert.equal(after.sent, 3, name);
+        }
+    }
+});
+test('clase: pausar y reanudar enseguida nunca arranca un segundo envío (en la espera, con un envío en curso y varias veces)', async () => {
+    async function waitUntil(condition, label) {
+        const deadline = Date.now() + 5000;
+        while (!condition()) {
+            if (Date.now() > deadline) throw new Error(`tiempo agotado: ${label}`);
+            await new Promise(resolve => setTimeout(resolve, 2));
+        }
+    }
+    const cases = [
+        ['en la espera entre mensajes', [['ok'], ['ok'], ['ok'], ['ok']], async (fake) => {
+            await waitUntil(() => fake.calls.get(numberFor(0)) === 1 && logic.getCampaignStatus().sent === 1, 'primer envío');
+            const { id } = logic.getCampaignStatus();
+            logic.pauseSending(id);
+            logic.resumeSending(id);
+        }],
+        ['con un envío en curso', [['hold:ok'], ['ok'], ['ok'], ['ok'], ['ok'], ['ok']], async (fake) => {
+            await waitUntil(() => fake.pending.has(numberFor(0)), 'envío en curso');
+            const { id } = logic.getCampaignStatus();
+            logic.pauseSending(id);
+            logic.resumeSending(id);
+            await new Promise(resolve => setTimeout(resolve, 150));
+            fake.pending.get(numberFor(0))();
+        }],
+        ['tres veces seguidas', [['hold:ok'], ['ok'], ['ok'], ['ok'], ['ok']], async (fake) => {
+            await waitUntil(() => fake.pending.has(numberFor(0)), 'envío en curso');
+            const { id } = logic.getCampaignStatus();
+            for (let n = 0; n < 3; n++) {
+                logic.pauseSending(id);
+                logic.resumeSending(id);
+            }
+            await new Promise(resolve => setTimeout(resolve, 150));
+            fake.pending.get(numberFor(0))();
+        }]
+    ];
+    for (const [name, scripts, act] of cases) {
+        logic.clearCampaign();
+        const contacts = buildContacts(scripts);
+        const fake = createFakeAdapter(contacts);
+        logic.setAdapterForTesting(fake);
+        const violations = [];
+        const running = logic.startSending({ ...BASE_CONFIG, sendDelay: 0.2, timeout: 5000, excelPath: writeExcel(contacts) }, (p) => {
+            if (processedOf(p) > p.currentIndex) violations.push(`${processedOf(p)} > ${p.currentIndex}`);
+        }, () => {}, 0, null, null);
+        await act(fake);
+        await running;
+        await waitUntil(() => logic.getCampaignStatus().status === 'finished', `${name}: terminar`);
+        const after = logic.getCampaignStatus();
+        for (let i = 0; i < scripts.length; i++) {
+            // El adaptador falso cuenta dos llamadas para un «hold:» (retener y luego responder).
+            const expectedCalls = scripts[i][0].startsWith('hold:') ? 2 : 1;
+            assert.equal(fake.calls.get(numberFor(i)), expectedCalls, `${name}: contacto ${i} recibió ${fake.calls.get(numberFor(i))}`);
+        }
+        assert.equal(after.sent, scripts.length, name);
+        assert.equal(processedOf(after), scripts.length, name);
+        assert.deepEqual(violations, [], name);
+    }
+});
+// ----------------------------------------------------------------------------
+// Un solo lazo de envío: operaciones del usuario en los momentos clave
+// ----------------------------------------------------------------------------
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const sleepMs = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+async function waitFor(condition, label, timeoutMs = 5000) {
+    const deadline = Date.now() + timeoutMs;
+    while (!condition()) {
+        if (Date.now() > deadline) throw new Error(`tiempo agotado: ${label}`);
+        await tick();
+    }
+}
+
+const probeNumber = (group, index) => `5${group}9000${String(index).padStart(3, '0')}`;
+
+function writeProbeExcel(group, count) {
+    const rows = Array.from({ length: count }, (_, i) => ({ item: i + 1, numero: probeNumber(group, i), nombre: `C${i}` }));
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, XLSX.utils.json_to_sheet(rows), 'Hoja1');
+    const excelPath = path.join(tmpDir, `sonda-${group}-${Date.now()}-${Math.random().toString(36).slice(2)}.xlsx`);
+    XLSX.writeFile(workbook, excelPath);
+    return excelPath;
+}
+
+/**
+ * WhatsApp falso para las pruebas del lazo: cuenta intentos, entregas y envíos simultáneos
+ * por campaña (el segundo dígito del número), y anota todo envío que salga sin su marca.
+ */
+function createLoopProbe() {
+    const probe = {
+        isTestAdapter: true,
+        ready: true,
+        alive: true,
+        plans: new Map(),
+        attempts: new Map(),
+        delivered: new Map(),
+        holds: [],
+        holdVerification: false,
+        verifications: [],
+        reconnections: [],
+        unmarked: [],
+        maxInFlight: new Map(),
+        totalAttempts: 0
+    };
+    const inFlight = new Map();
+
+    async function send(numero) {
+        const key = String(numero);
+        const group = key[1];
+        probe.totalAttempts++;
+        probe.attempts.set(key, (probe.attempts.get(key) || 0) + 1);
+        const pending = logic.getCampaignStatus().pendingSend;
+        if (!pending || pending.numero !== key) probe.unmarked.push(key);
+        inFlight.set(group, (inFlight.get(group) || 0) + 1);
+        probe.maxInFlight.set(group, Math.max(probe.maxInFlight.get(group) || 0, inFlight.get(group)));
+        const plan = probe.plans.get(key);
+        const step = plan && plan.length ? plan.shift() : 'ok';
+        try {
+            if (step === 'hold') await new Promise(resolve => probe.holds.push(resolve));
+            if (step === 'error') throw new Error('algo raro');
+            probe.delivered.set(key, (probe.delivered.get(key) || 0) + 1);
+            return { key: { id: 'x' } };
+        } finally {
+            inFlight.set(group, inFlight.get(group) - 1);
+        }
+    }
+
+    Object.assign(probe, {
+        isAuthenticated: () => probe.ready,
+        getConnectionState: () => 'open',
+        getPhoneNumber: () => '50400000000',
+        verifyConnectionAlive: () => (probe.holdVerification
+            ? new Promise(resolve => probe.verifications.push(resolve))
+            : Promise.resolve(probe.alive)),
+        ensureConnectionReady: () => (probe.alive ? Promise.resolve(true) : new Promise(resolve => probe.reconnections.push(resolve))),
+        updateActivity: () => {},
+        checkNumberRegistered: async () => ({ exists: true, checked: true }),
+        sendTextMessage: send,
+        sendMediaMessage: send,
+        destroy: async () => {},
+        /** WhatsApp vuelve y responde todo lo que tenía retenido. */
+        releaseAll() {
+            probe.ready = true;
+            probe.alive = true;
+            probe.holdVerification = false;
+            for (const resolve of probe.verifications.splice(0)) resolve(true);
+            for (const resolve of probe.holds.splice(0)) resolve();
+            for (const resolve of probe.reconnections.splice(0)) resolve(true);
+        },
+        deliveredInGroup(group) {
+            let count = 0;
+            for (const [key, times] of probe.delivered) if (key[1] === String(group)) count += times;
+            return count;
+        }
+    });
+    return probe;
+}
+
+// Con el modo prueba, 2 s de espera entre mensajes y entre reintentos son 4 ms.
+const PROBE_CONFIG = { ...BASE_CONFIG, sendDelay: 2, timeout: 2500000, maxRetries: 2, countryCode: '' };
+const PROBE_CONTACTS = 3;
+
+function startProbeCampaign(probe, group, violations, logs = []) {
+    const excelPath = writeProbeExcel(group, PROBE_CONTACTS);
+    const promise = logic.startSending({ ...PROBE_CONFIG, excelPath }, (p) => {
+        const processed = p.sent + p.failedCount + p.skippedCount + (p.untrackedCount || 0);
+        if (processed !== p.currentIndex) violations.push(`${p.status}: ${processed} procesados con avance ${p.currentIndex}`);
+    }, (line) => logs.push(line), 0, null, null);
+    return { excelPath, promise };
+}
+
+const current = () => logic.getCampaignStatus();
+
+const LOOP_MOMENTS = {
+    'en la espera entre mensajes': async () => {
+        await waitFor(() => current().sent === 1, 'primer envío');
+    },
+    'con un envío en curso': async (probe) => {
+        await waitFor(() => probe.holds.length === 1, 'envío en curso');
+    },
+    'estacionado en una pausa': async (probe, started) => {
+        await waitFor(() => current().sent === 1, 'primer envío');
+        assert.equal(logic.pauseSending(current().id), true);
+        await started.promise;
+    },
+    'esperando a que WhatsApp esté listo': async () => {
+        await tick();
+        await tick();
+    },
+    'comprobando la conexión antes de enviar': async (probe) => {
+        await waitFor(() => probe.verifications.length === 1, 'comprobación pendiente');
+    },
+    'esperando una reconexión que no vuelve': async (probe) => {
+        await waitFor(() => probe.reconnections.length === 1, 'reconexión pendiente');
+    },
+    'en la espera entre reintentos': async (probe) => {
+        await waitFor(() => probe.attempts.get(probeNumber(0, 0)) === 1 && current().pendingSend === null, 'primer intento fallido');
+    }
+};
+
+function prepareMoment(name, probe) {
+    if (name === 'con un envío en curso') probe.plans.set(probeNumber(0, 0), ['hold']);
+    if (name === 'esperando a que WhatsApp esté listo') probe.ready = false;
+    if (name === 'comprobando la conexión antes de enviar') probe.holdVerification = true;
+    if (name === 'esperando una reconexión que no vuelve') probe.alive = false;
+    if (name === 'en la espera entre reintentos') probe.plans.set(probeNumber(0, 0), ['error']);
+}
+
+/** Cada operación comprueba su efecto inmediato y dice en qué estado tiene que terminar la campaña. */
+const USER_OPERATIONS = {
+    pausar(ctx, label) {
+        const before = current();
+        assert.equal(logic.pauseSending(before.id), before.status === 'running', `${label}: pausar`);
+        if (before.status === 'running') assert.equal(current().status, 'paused', `${label}: pausar`);
+    },
+    reanudar(ctx, label) {
+        const before = current();
+        assert.equal(logic.resumeSending(before.id), before.status === 'paused', `${label}: reanudar`);
+        if (before.status === 'paused') assert.equal(current().status, 'running', `${label}: reanudar`);
+    },
+    detener(ctx, label) {
+        const before = current();
+        assert.equal(logic.stopSending(before.id), before.id !== null, `${label}: detener`);
+        if (before.status === 'running' || before.status === 'paused') {
+            assert.ok(['stopping', 'stopped'].includes(current().status), `${label}: detener dejó «${current().status}»`);
+            ctx.expected = 'stopped';
+        } else {
+            assert.equal(current().status, before.status, `${label}: detener no cambia una campaña quieta`);
+        }
+    },
+    limpiar(ctx, label) {
+        logic.clearCampaign();
+        assert.equal(current().status, 'inactive', `${label}: limpiar`);
+        assert.equal(current().id, null, `${label}: limpiar`);
+        ctx.expected = 'inactive';
+    },
+    nueva(ctx, label) {
+        const before = current();
+        const group = ctx.nextGroup;
+        const started = startProbeCampaign(ctx.probe, group, ctx.violations, ctx.logs);
+        const after = current();
+        if (before.status === 'running' || before.status === 'stopping') {
+            assert.equal(after.status, before.status, `${label}: una campaña activa rechaza otro inicio`);
+            assert.equal(after.config.excelPath, before.config.excelPath, `${label}: la campaña activa sigue siendo la misma`);
+            assert.equal(after.currentIndex, before.currentIndex, `${label}: el inicio rechazado no toca el avance`);
+        } else {
+            assert.equal(after.status, 'running', `${label}: campaña nueva`);
+            assert.equal(after.config.excelPath, started.excelPath, `${label}: campaña nueva`);
+            ctx.nextGroup++;
+            ctx.group = group;
+            ctx.expected = 'finished';
+        }
+    }
+};
+
+function sequencesUpTo(names, maxLength) {
+    let level = [[]];
+    const all = [];
+    for (let length = 1; length <= maxLength; length++) {
+        level = level.flatMap(prefix => names.map(name => [...prefix, name]));
+        all.push(...level);
+    }
+    return all;
+}
+
+async function runLoopScenario(moment, operations, withGaps) {
+    const label = `${moment} → ${operations.join(' → ')}${withGaps ? ' (con respiro)' : ''}`;
+    logic.clearCampaign();
+    const probe = createLoopProbe();
+    logic.setAdapterForTesting(probe);
+    prepareMoment(moment, probe);
+
+    const ctx = { probe, violations: [], logs: [], expected: 'finished', group: 0, nextGroup: 1 };
+    const started = startProbeCampaign(probe, 0, ctx.violations, ctx.logs);
+    await LOOP_MOMENTS[moment](probe, started);
+
+    for (const operation of operations) {
+        USER_OPERATIONS[operation](ctx, label);
+        if (withGaps) await tick();
+    }
+
+    // En pausa no sale ningún intento nuevo, aunque WhatsApp ya haya vuelto. El que estaba
+    // en curso ya está contado.
+    const attemptsAtPause = probe.totalAttempts;
+    probe.releaseAll();
+
+    if (current().status === 'paused') {
+        await sleepMs(12);
+        assert.equal(current().status, 'paused', `${label}: la pausa se sostiene`);
+        assert.equal(probe.totalAttempts, attemptsAtPause, `${label}: en pausa salió un intento`);
+    }
+
+    // Como la persona: reanuda lo que quedó en pausa. Si queda «en marcha» sin lazo, o
+    // «deteniendo» para siempre, esto se agota.
+    await waitFor(() => {
+        const { status, id } = current();
+        if (status === 'paused') {
+            assert.equal(logic.resumeSending(id), true, `${label}: reanudar al final`);
+            return false;
+        }
+        return ['finished', 'stopped', 'inactive'].includes(status);
+    }, `${label}: quedó «${current().status}»`, 4000);
+
+    const final = current();
+    assert.equal(final.status, ctx.expected, `${label}: estado final`);
+    assert.deepEqual(ctx.violations, [], `${label}: invariante`);
+    assert.deepEqual(probe.unmarked, [], `${label}: envío sin marca`);
+    for (const [group, max] of probe.maxInFlight) {
+        assert.ok(max <= 1, `${label}: ${max} envíos a la vez en la campaña ${group}`);
+    }
+    for (const [numero, times] of probe.delivered) {
+        assert.equal(times, 1, `${label}: ${numero} recibió ${times} mensajes`);
+    }
+    for (const [numero, times] of probe.attempts) {
+        const allowed = numero === probeNumber(0, 0) && moment === 'en la espera entre reintentos' ? 2 : 1;
+        assert.ok(times <= allowed, `${label}: ${numero} tuvo ${times} intentos`);
+    }
+    const processed = final.sent + final.failedCount + final.skippedCount + (final.untrackedCount || 0);
+    assert.equal(processed, final.currentIndex, `${label}: invariante final`);
+    if (ctx.expected === 'finished') {
+        assert.equal(final.sent, PROBE_CONTACTS, `${label}: enviados`);
+        for (let i = 0; i < PROBE_CONTACTS; i++) {
+            assert.equal(probe.delivered.get(probeNumber(ctx.group, i)), 1, `${label}: contacto ${i} de la campaña vigente`);
+        }
+    } else if (ctx.expected === 'stopped') {
+        assert.equal(final.sent, probe.deliveredInGroup(ctx.group), `${label}: enviados contra lo que recibió WhatsApp`);
+        assert.equal(final.pendingSend, null, `${label}: sin envío en curso al detener`);
+    } else {
+        assert.equal(final.sent, 0, `${label}: campaña limpia`);
+    }
+    return { label, probe, attempts: probe.totalAttempts };
+}
+
+test('clase: pausar, reanudar, detener, campaña nueva y limpiar, en cualquier orden y momento, dejan un solo lazo, ningún duplicado y un estado quieto', async () => {
+    logic.enableTestMode({ scenario: 'normal', timeScale: 1 / 500 });
+    const operations = Object.keys(USER_OPERATIONS);
+    const deepMoments = ['en la espera entre mensajes', 'con un envío en curso', 'estacionado en una pausa'];
+    const finished = [];
+    let runs = 0;
+    for (const moment of Object.keys(LOOP_MOMENTS)) {
+        const maxLength = deepMoments.includes(moment) ? 3 : 2;
+        for (const sequence of sequencesUpTo(operations, maxLength)) {
+            finished.push(await runLoopScenario(moment, sequence, false));
+            runs++;
+            // Las mismas operaciones como clics separados: el lazo llega a reaccionar entre una y otra.
+            if (sequence.length === 2) {
+                finished.push(await runLoopScenario(moment, sequence, true));
+                runs++;
+            }
+        }
+    }
+    assert.equal(runs, 3 * (5 + 25 * 2 + 125) + 4 * (5 + 25 * 2));
+
+    // Ningún lazo anulado o superado vuelve a enviar después de que su caso terminó.
+    logic.clearCampaign();
+    await sleepMs(150);
+    for (const { label, probe, attempts } of finished) {
+        assert.equal(probe.totalAttempts, attempts, `${label}: salió un envío después de terminar`);
+    }
+});
+
+test('pausar, reanudar y detener con un envío en curso termina detenida, no «deteniendo»', async () => {
+    const result = await runLoopScenario('con un envío en curso', ['pausar', 'reanudar', 'detener'], true);
+    assert.equal(current().status, 'stopped');
+    assert.equal(current().sent, 1);
+    assert.equal(result.probe.totalAttempts, 1);
+});
+
+test('un segundo inicio con la campaña en marcha se rechaza sin frenarla; caso contrario, sobre una detenida arranca', async () => {
+    logic.clearCampaign();
+    const probe = createLoopProbe();
+    logic.setAdapterForTesting(probe);
+    probe.plans.set(probeNumber(0, 0), ['hold']);
+    const violations = [];
+    const logs = [];
+    startProbeCampaign(probe, 0, violations, logs);
+    await waitFor(() => probe.holds.length === 1, 'envío en curso');
+    const first = current();
+
+    await startProbeCampaign(probe, 1, violations, logs).promise;
+    assert.equal(current().id, first.id);
+    assert.equal(current().status, 'running');
+    assert.ok(logs.includes('Esperá a que la campaña actual se detenga para iniciar otra.'));
+
+    probe.releaseAll();
+    await waitFor(() => current().status === 'finished', 'la primera campaña termina');
+    assert.equal(current().sent, PROBE_CONTACTS);
+    assert.equal(probe.deliveredInGroup(0), PROBE_CONTACTS);
+    assert.equal(probe.deliveredInGroup(1), 0);
+
+    await startProbeCampaign(probe, 2, violations, logs).promise;
+    assert.equal(current().status, 'finished');
+    assert.equal(probe.deliveredInGroup(2), PROBE_CONTACTS);
+    assert.deepEqual(violations, []);
+});
+
+test('un lazo que espera a WhatsApp no traba lo que sigue: la misma campaña envía cuando conecta y una nueva no lo espera', async () => {
+    logic.clearCampaign();
+    const waiting = createLoopProbe();
+    waiting.ready = false;
+    logic.setAdapterForTesting(waiting);
+    const violations = [];
+    startProbeCampaign(waiting, 0, violations);
+    await sleepMs(20);
+    const { id } = current();
+    assert.equal(current().status, 'running');
+    assert.equal(waiting.totalAttempts, 0);
+
+    // El cliente se reinicia mientras tanto: llega otro adaptador, sin ningún aviso de «listo».
+    assert.equal(logic.pauseSending(id), true);
+    assert.equal(logic.resumeSending(id), true);
+    const reconnected = createLoopProbe();
+    logic.setAdapterForTesting(reconnected);
+    await waitFor(() => current().status === 'finished', 'la campaña envía al conectar', 3000);
+    assert.equal(reconnected.deliveredInGroup(0), PROBE_CONTACTS);
+    assert.equal(waiting.totalAttempts, 0);
+
+    // Caso de la campaña nueva: la anterior quedó esperando una reconexión que nunca vuelve.
+    logic.clearCampaign();
+    const stuck = createLoopProbe();
+    stuck.alive = false;
+    logic.setAdapterForTesting(stuck);
+    startProbeCampaign(stuck, 0, violations);
+    await waitFor(() => stuck.reconnections.length === 1, 'reconexión pendiente');
+    assert.equal(logic.stopSending(current().id), true);
+    await waitFor(() => current().status === 'stopped', 'detener no espera a la reconexión', 1000);
+
+    const fresh = createLoopProbe();
+    logic.setAdapterForTesting(fresh);
+    await startProbeCampaign(fresh, 1, violations).promise;
+    assert.equal(current().status, 'finished');
+    assert.equal(fresh.deliveredInGroup(1), PROBE_CONTACTS);
+    assert.equal(stuck.totalAttempts, 0);
+    assert.deepEqual(violations, []);
+});
+
+test('la marca de envío en curso se borra cuando WhatsApp responde con un error común; caso contrario, queda mientras no hay respuesta', async () => {
+    logic.clearCampaign();
+    const probe = createLoopProbe();
+    logic.setAdapterForTesting(probe);
+    probe.plans.set(probeNumber(0, 0), ['error', 'hold']);
+    const seen = [];
+    const excelPath = writeProbeExcel(0, PROBE_CONTACTS);
+    logic.startSending({ ...PROBE_CONFIG, excelPath }, (p) => seen.push(JSON.parse(JSON.stringify(p))), () => {}, 0, null, null);
+
+    await waitFor(() => probe.attempts.get(probeNumber(0, 0)) === 1 && current().pendingSend === null, 'primer intento fallido');
+    const savedBetweenRetries = seen[seen.length - 1];
+    assert.equal(savedBetweenRetries.pendingSend, null, 'lo último guardado no trae la marca');
+    assert.equal(savedBetweenRetries.currentIndex, 0);
+
+    await waitFor(() => probe.holds.length === 1, 'segundo intento en curso');
+    const savedDuringAttempt = seen[seen.length - 1];
+    assert.deepEqual(savedDuringAttempt.pendingSend, { index: 0, numero: probeNumber(0, 0) });
+
+    // La app se cierra entre reintentos: al reabrir, ese contacto se envía.
+    logic.clearCampaign();
+    probe.releaseAll();
+    const reopened = createLoopProbe();
+    logic.setAdapterForTesting(reopened);
+    logic.restartSendingFromState({ ...savedBetweenRetries, status: 'paused' }, () => {}, () => {});
+    assert.equal(logic.resumeSending(current().id), true);
+    await waitFor(() => current().status === 'finished', 'termina tras reabrir');
+    assert.equal(reopened.delivered.get(probeNumber(0, 0)), 1);
+    assert.equal(current().failedCount, 0);
+
+    // Caso contrario: se cierra con el intento en curso y ese contacto no se reenvía.
+    logic.clearCampaign();
+    const reopenedMidSend = createLoopProbe();
+    logic.setAdapterForTesting(reopenedMidSend);
+    logic.restartSendingFromState({ ...savedDuringAttempt, status: 'paused' }, () => {}, () => {});
+    assert.equal(logic.resumeSending(current().id), true);
+    await waitFor(() => current().status === 'finished', 'termina tras reabrir con envío en curso');
+    assert.equal(reopenedMidSend.delivered.get(probeNumber(0, 0)), undefined);
+    assert.equal(current().failedCount, 1);
+    assert.equal(current().sent, PROBE_CONTACTS - 1);
+});
+
+test('detener una campaña sin lazo vivo la deja detenida al instante; una terminada sigue terminada', async () => {
+    const first = await runCampaign([['bad-request'], ['bad-request'], ['bad-request'], ['ok']], { resumeUntilDone: false });
+    const persisted = JSON.parse(JSON.stringify(first.status));
+    logic.clearCampaign();
+    logic.restartSendingFromState(persisted, () => {}, () => {});
+    const progress = [];
+    logic.restartSendingFromState(persisted, (p) => progress.push(p.status), () => {});
+    assert.equal(logic.stopSending(persisted.id), true);
+    assert.equal(current().status, 'stopped');
+    assert.equal(progress[progress.length - 1], 'stopped');
+    assert.equal(logic.resumeSending(persisted.id), false);
+
+    const done = await runCampaign([['ok']]);
+    assert.equal(done.status.status, 'finished');
+    assert.equal(logic.stopSending(done.status.id), true);
+    assert.equal(current().status, 'finished');
+    assert.equal(current().lastEvent.type, 'finished');
 });

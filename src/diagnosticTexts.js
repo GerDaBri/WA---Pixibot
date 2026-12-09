@@ -5,12 +5,12 @@
  */
 const DIAGNOSTIC_FAILURE_TEXTS = {
     offline: {
-        title: 'No hay conexión con el servidor.',
+        title: 'No se pudo conectar con el servidor.',
         detail: 'Revisá tu internet y probá de nuevo. Lo que escribiste no se perdió.',
         canRetry: true
     },
     unauthorized: {
-        title: 'Tu licencia no está activa en este equipo.',
+        title: 'No se pudo validar la licencia de este equipo.',
         detail: 'Revisá tu licencia en «Ver Licencia» y probá de nuevo. Lo que escribiste no se perdió.',
         canRetry: true
     },

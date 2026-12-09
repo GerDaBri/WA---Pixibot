@@ -20,6 +20,7 @@ const { initializeLogging, createLogger: createModuleLogger, getMainLogger, crea
 const {
     ERROR_CLASSES,
     SKIP_REASONS,
+    UNCONFIRMED_SEND_REASON,
     RESTRICTION_STREAK_TO_PAUSE,
     classifySendError,
     reasonFor,
@@ -45,6 +46,27 @@ const SessionManager = require('./managers/session-manager');
 let adapter = null; // WhatsApp adapter instance
 let logger = null;  // Winston logger instance
 
+// Número de prueba: solo con el adaptador falso las esperas se acortan, así una
+// ráfaga nunca puede salir por un WhatsApp real.
+let testMode = null;
+
+function enableTestMode({ scenario = 'completo', timeScale = 1 / 60 } = {}) {
+    if (!(timeScale > 0 && timeScale <= 1)) {
+        throw new Error(`timeScale fuera de rango: ${timeScale}`);
+    }
+    testMode = Object.freeze({ scenario, timeScale });
+    return testMode;
+}
+
+function getTestMode() {
+    return testMode;
+}
+
+function scaledMs(ms) {
+    if (!testMode || !adapter || adapter.isTestAdapter !== true) return ms;
+    return Math.max(1, Math.round(ms * testMode.timeScale));
+}
+
 let clientReadyPromise = null;
 let resolveClientReady = null;
 let rejectClientReady = null;
@@ -58,9 +80,6 @@ let reconnectAttempts = 0;
 const maxReconnectAttempts = 5;
 const reconnectDelay = 5000;
 let reconnectTimeout = null;
-
-// Campaign abort controller - used to cancel pending async operations
-let campaignAbortController = null;
 
 // ----------------------------------------------------------------------------
 // Media-send tuning (anti-duplicate + size guard)
@@ -94,7 +113,6 @@ function createInitialCampaignState() {
         ...createCampaignCounters(),
         progressCallback: null,
         logCallback: null,
-        resumePromiseResolver: null,
         countdownCallback: null,
         countdownState: {
             isActive: false,
@@ -106,6 +124,105 @@ function createInitialCampaignState() {
 }
 
 let campaignState = createInitialCampaignState();
+
+// ============================================================================
+// SEND LOOP OWNERSHIP
+// ============================================================================
+
+// Una campaña tiene un único lazo de envío y solo él envía y mueve el avance. Pausar
+// no lo hace salir: queda estacionado y Reanudar lo despierta; así nunca hay que
+// arrancar un segundo lazo mientras el primero sigue vivo. Detener le pide salir.
+// Limpiar o empezar otra campaña lo anulan: un lazo anulado no vuelve a enviar ni a
+// tocar el estado, por eso nadie tiene que esperarlo.
+let activeRun = null;
+
+const CLIENT_READY_POLL_MS = 200;
+// Red de seguridad por si el adaptador no respeta sus propios topes (consultas de 60 s).
+const ADAPTER_CALL_MAX_MS = 90000;
+const ADAPTER_RECONNECT_MARGIN_MS = 60000;
+
+function createLoopRun() {
+    let wake = null;
+    let settle = null;
+    const exitListeners = new Set();
+
+    const run = {
+        cancelled: false,
+        exitRequested: false,
+        parked: false,
+        settled: null,
+
+        markSettled() {
+            settle();
+        },
+
+        poke() {
+            if (wake) wake();
+        },
+
+        requestExit() {
+            run.exitRequested = true;
+            for (const listener of [...exitListeners]) listener();
+            run.poke();
+        },
+
+        /** Espera que termina sola o cuando una operación del usuario despierta al lazo. */
+        sleep(ms) {
+            return new Promise(resolve => {
+                let timer = null;
+                const done = () => {
+                    if (timer) clearTimeout(timer);
+                    if (wake === done) wake = null;
+                    resolve();
+                };
+                wake = done;
+                if (Number.isFinite(ms)) timer = setTimeout(done, Math.max(0, ms));
+            });
+        },
+
+        /**
+         * Espera una llamada que no es un envío, sin quedar atado a ella: si piden salir
+         * devuelve { interrupted: true }, y si pasa el tope devuelve `timeoutValue`.
+         */
+        untilExit(promise, timeoutMs = 0, timeoutValue = undefined) {
+            return new Promise((resolve, reject) => {
+                let timer = null;
+                const release = () => {
+                    if (timer) clearTimeout(timer);
+                    exitListeners.delete(onExit);
+                };
+                const finish = (result) => {
+                    release();
+                    resolve(result);
+                };
+                const onExit = () => finish({ interrupted: true });
+                exitListeners.add(onExit);
+                if (timeoutMs > 0) {
+                    timer = setTimeout(() => finish({ interrupted: false, value: timeoutValue }), timeoutMs);
+                }
+                Promise.resolve(promise).then(
+                    value => finish({ interrupted: false, value }),
+                    error => {
+                        release();
+                        reject(error);
+                    }
+                );
+                if (run.exitRequested) onExit();
+            });
+        }
+    };
+
+    run.settled = new Promise(resolve => { settle = resolve; });
+    return run;
+}
+
+function revokeActiveRun() {
+    const run = activeRun;
+    if (!run) return;
+    activeRun = null;
+    run.cancelled = true;
+    run.requestExit();
+}
 
 // ============================================================================
 // LOGGER INITIALIZATION
@@ -289,58 +406,28 @@ function notifyCountdown(remainingTime, totalTime) {
 }
 
 /**
- * Controlled delay with countdown notifications
- * Includes periodic connection health checks during long pauses
- * @param {number} delayMs - Delay in milliseconds
- * @param {string} type - Type of delay ('send' or 'pause')
- * @param {string} campaignId - ID of the campaign that started this delay (for validation)
- * @returns {Promise<boolean>} - Returns true if delay completed, false if aborted
+ * Espera entre mensajes o pausa programada, con cuenta regresiva.
+ * Devuelve true si se cumplió entera y false si la campaña dejó de estar en marcha
+ * (pausa, detención o lazo anulado): el lazo vuelve a su tope y decide ahí.
+ * Una pausa seguida de un Reanudar antes de que la espera lo note no la corta.
  */
-async function controlledDelay(delayMs, type = 'send', campaignId = null) {
-    setCountdownState(type === 'pause' ? 'pausing' : 'sending');
+async function controlledDelay(requestedMs, type, run) {
+    const delayMs = scaledMs(requestedMs);
+    const countdownType = type === 'pause' ? 'pausing' : 'sending';
+    const interrupted = () => run.cancelled || campaignState.status !== 'running';
+
+    if (interrupted()) return false;
+    setCountdownState(countdownType);
     // Notify initial countdown immediately so UI shows correct time from the start
     notifyCountdown(delayMs, delayMs);
 
-    const startTime = Date.now();
-    const endTime = startTime + delayMs;
+    const endTime = Date.now() + delayMs;
     let lastConnectionCheck = Date.now();
     const CONNECTION_CHECK_INTERVAL = 60000; // Check connection every 60 seconds during pauses
 
     while (Date.now() < endTime) {
-        // Check for stopping
-        if (campaignState.status === 'stopping') {
-            console.log('whatsapp-logic: controlledDelay aborted - campaign stopping');
-            setCountdownState('idle');
-            return false;
-        }
-
-        // Check for paused (user paused the campaign)
-        if (campaignState.status === 'paused') {
-            console.log('whatsapp-logic: controlledDelay aborted - campaign paused');
-            setCountdownState('idle');
-            return false;
-        }
-
-        // Check if abort was signaled (AbortController may be null after abort)
-        if (!campaignAbortController || campaignAbortController.signal.aborted) {
-            console.log('whatsapp-logic: controlledDelay aborted via AbortController (signal aborted or controller null)');
-            setCountdownState('idle');
-            return false;
-        }
-
-        // Check if campaign ID changed (new campaign started)
-        if (campaignId && campaignState.id !== campaignId) {
-            console.log(`whatsapp-logic: controlledDelay aborted - campaign ID changed from ${campaignId} to ${campaignState.id}`);
-            setCountdownState('idle');
-            return false;
-        }
-
-        // Check if campaign became inactive (was cleared)
-        if (campaignState.status === 'inactive') {
-            console.log('whatsapp-logic: controlledDelay aborted - campaign became inactive');
-            setCountdownState('idle');
-            return false;
-        }
+        if (interrupted()) return false;
+        if (campaignState.countdownState.type !== countdownType) setCountdownState(countdownType);
 
         // Periodic connection health check during long pauses
         const timeSinceLastCheck = Date.now() - lastConnectionCheck;
@@ -348,15 +435,17 @@ async function controlledDelay(delayMs, type = 'send', campaignId = null) {
             lastConnectionCheck = Date.now();
 
             if (adapter && typeof adapter.verifyConnectionAlive === 'function') {
-                const isAlive = await adapter.verifyConnectionAlive();
-                if (!isAlive) {
+                const alive = await run.untilExit(adapter.verifyConnectionAlive(), ADAPTER_CALL_MAX_MS, false);
+                if (alive.interrupted || interrupted()) return false;
+                if (!alive.value) {
                     logger?.warn('controlledDelay: Connection not alive during pause, attempting silent reconnect');
                     console.log('whatsapp-logic: Connection lost during pause, attempting to restore...');
 
                     // Try to restore connection silently
-                    if (typeof adapter.ensureConnectionReady === 'function') {
-                        const restored = await adapter.ensureConnectionReady(30000);
-                        if (restored) {
+                    if (adapter && typeof adapter.ensureConnectionReady === 'function') {
+                        const restored = await run.untilExit(adapter.ensureConnectionReady(30000), 30000 + ADAPTER_RECONNECT_MARGIN_MS, false);
+                        if (restored.interrupted || interrupted()) return false;
+                        if (restored.value) {
                             logger?.info('controlledDelay: Connection restored during pause');
                             console.log('whatsapp-logic: Connection restored successfully during pause');
                         } else {
@@ -370,29 +459,32 @@ async function controlledDelay(delayMs, type = 'send', campaignId = null) {
             }
         }
 
-        const remaining = endTime - Date.now();
+        const remaining = Math.max(0, endTime - Date.now());
         notifyCountdown(remaining, delayMs);
 
         // Wait 1 second or remaining time, whichever is smaller
-        await delay(Math.min(1000, remaining));
+        await run.sleep(Math.min(1000, remaining));
     }
 
+    if (interrupted()) return false;
     notifyCountdown(0, delayMs);
 
     // Final connection verification before returning (pause is about to end)
     if (type === 'pause' && adapter && typeof adapter.verifyConnectionAlive === 'function') {
-        const isReady = await adapter.verifyConnectionAlive();
-        if (!isReady) {
+        const ready = await run.untilExit(adapter.verifyConnectionAlive(), ADAPTER_CALL_MAX_MS, false);
+        if (ready.interrupted || interrupted()) return false;
+        if (!ready.value) {
             logger?.warn('controlledDelay: Connection not ready at end of pause, ensuring connection...');
             console.log('whatsapp-logic: Connection check failed at end of pause, restoring...');
 
-            if (typeof adapter.ensureConnectionReady === 'function') {
-                await adapter.ensureConnectionReady(30000);
+            if (adapter && typeof adapter.ensureConnectionReady === 'function') {
+                const restored = await run.untilExit(adapter.ensureConnectionReady(30000), 30000 + ADAPTER_RECONNECT_MARGIN_MS, false);
+                if (restored.interrupted) return false;
             }
         }
     }
 
-    return true;
+    return !interrupted();
 }
 
 // ============================================================================
@@ -532,7 +624,7 @@ async function initializeClient(dataPath, onQrCode, onClientReady, onDisconnecte
 
         // Create new Baileys adapter
         logger?.info(`${logPrefix}: Creating new Baileys adapter`);
-        adapter = createAdapter('baileys');
+        adapter = testMode ? createAdapter('prueba', testMode) : createAdapter('baileys');
 
         // Attach Winston logger to adapter for file logging
         if (logger && adapter && typeof adapter.setExternalLogger === 'function') {
@@ -565,6 +657,7 @@ async function initializeClient(dataPath, onQrCode, onClientReady, onDisconnecte
                 console.log(`[${timestamp}] whatsapp-logic: Resolving clientReadyPromise`);
                 resolveClientReady();
             }
+            if (activeRun) activeRun.poke();
 
             if (onClientReady) {
                 console.log(`[${timestamp}] whatsapp-logic: Calling onClientReady callback`);
@@ -674,27 +767,6 @@ function getClientStatus() {
 
     console.log("whatsapp-logic: Returning 'disconnected' status");
     return { status: 'disconnected' };
-}
-
-// ============================================================================
-// WAIT FOR CLIENT READY
-// ============================================================================
-
-async function waitForClientReady() {
-    if (adapter && adapter.isAuthenticated()) {
-        console.log("whatsapp-logic: Client is already ready (checked by waitForClientReady).");
-        return Promise.resolve();
-    }
-
-    console.log("whatsapp-logic: Client not yet ready. Waiting for 'ready' event...");
-
-    if (!clientReadyPromise) {
-        clientReadyPromise = new Promise(resolve => {
-            resolveClientReady = resolve;
-        });
-    }
-
-    return clientReadyPromise;
 }
 
 // ============================================================================
@@ -855,11 +927,26 @@ function isStopRequested() {
     return campaignState.status === 'stopping' || campaignState.status === 'stopped';
 }
 
+function sendInterruptedError() {
+    const error = new Error('SEND_INTERRUPTED');
+    error.interrupted = true;
+    return error;
+}
+
 /**
  * Send message with retries
  * Now includes automatic silent reconnection attempt on session closed errors
+ *
+ * `control` lo da el lazo: decide si puede salir un intento, anota el intento en curso
+ * y hace interrumpibles las esperas que no son un envío. Si la campaña deja de estar en
+ * marcha antes de un intento, lanza un error con `interrupted`: no quedó nada pendiente.
  */
-async function sendMessageWithRetries(phoneNumber, message, mediaPath = null, maxRetries = 3, initialTimeout = 30000, countryCode = '') {
+async function sendMessageWithRetries(phoneNumber, message, mediaPath, maxRetries, initialTimeout, countryCode, control) {
+    const guarded = async (promise, timeoutMs, timeoutValue) => {
+        const result = await control.untilExit(promise, timeoutMs, timeoutValue);
+        if (result.interrupted) throw sendInterruptedError();
+        return result.value;
+    };
     const logPrefix = `Send Message (${phoneNumber.toString().substring(0, 10)}...)`;
     let lastError;
     let sessionClosed = false;
@@ -868,12 +955,12 @@ async function sendMessageWithRetries(phoneNumber, message, mediaPath = null, ma
     let reconnectAttempted = false;
 
     // Scale the media timeout by file size (see MEDIA_TIMEOUT_* notes). Text keeps the caller's timeout.
-    let effectiveInitialTimeout = initialTimeout;
+    let effectiveInitialTimeout = scaledMs(initialTimeout);
     if (mediaPath) {
         try {
             const sizeBytes = fs.statSync(mediaPath).size;
             const sizeBasedMs = MEDIA_TIMEOUT_BASE_MS + Math.ceil(sizeBytes / MEDIA_UPLOAD_BYTES_PER_MS);
-            effectiveInitialTimeout = Math.min(MEDIA_TIMEOUT_MAX_MS, Math.max(initialTimeout, sizeBasedMs));
+            effectiveInitialTimeout = scaledMs(Math.min(MEDIA_TIMEOUT_MAX_MS, Math.max(initialTimeout, sizeBasedMs)));
             logger?.info(`${logPrefix}: Media timeout scaled to ${effectiveInitialTimeout}ms for ${Math.round(sizeBytes / 1024)}KB file`);
         } catch (statErr) {
             logger?.warn(`${logPrefix}: Could not stat media for timeout scaling: ${statErr.message}`);
@@ -885,13 +972,15 @@ async function sendMessageWithRetries(phoneNumber, message, mediaPath = null, ma
             const timeout = Math.floor(effectiveInitialTimeout * (1 + (attempt - 1) * 0.5));
             logger?.info(`${logPrefix}: Intento ${attempt}/${maxRetries} con timeout de ${timeout}ms`);
 
+            if (!control.canAttempt()) throw sendInterruptedError();
+
             // Before first attempt, verify connection is ready
             if (attempt === 1 && adapter && typeof adapter.verifyConnectionAlive === 'function') {
-                const isAlive = await adapter.verifyConnectionAlive();
+                const isAlive = await guarded(adapter.verifyConnectionAlive(), ADAPTER_CALL_MAX_MS, false);
                 if (!isAlive) {
                     logger?.warn(`${logPrefix}: Connection not alive before send, attempting to restore...`);
-                    if (typeof adapter.ensureConnectionReady === 'function') {
-                        const restored = await adapter.ensureConnectionReady(30000);
+                    if (adapter && typeof adapter.ensureConnectionReady === 'function') {
+                        const restored = await guarded(adapter.ensureConnectionReady(30000), 30000 + ADAPTER_RECONNECT_MARGIN_MS, false);
                         if (!restored) {
                             logger?.error(`${logPrefix}: Failed to restore connection before send`);
                             throw new Error('WhatsApp client is not connected');
@@ -903,6 +992,10 @@ async function sendMessageWithRetries(phoneNumber, message, mediaPath = null, ma
 
             let sendPromise;
 
+            // Sin ninguna espera entre el permiso, la marca y el envío: un lazo anulado o
+            // una campaña pausada no llegan a enviar, y ningún intento sale sin su marca.
+            if (!control.canAttempt()) throw sendInterruptedError();
+            control.markAttempt();
             if (mediaPath) {
                 sendPromise = adapter.sendMediaMessage(phoneNumber, mediaPath, message, countryCode);
             } else {
@@ -937,18 +1030,24 @@ async function sendMessageWithRetries(phoneNumber, message, mediaPath = null, ma
             return true;
 
         } catch (error) {
+            if (error.interrupted) throw error;
             lastError = error;
             logger?.warn(`${logPrefix}: Intento ${attempt}/${maxRetries} falló: ${error.message}`);
+
+            // Un vencimiento no dice si WhatsApp lo recibió: la marca queda hasta que el lazo lo anote.
+            if (!error.isTimeout) control.attemptFailed();
 
             // Detect session closed error
             if (isSessionClosedError(error)) {
                 // Try to reconnect silently before giving up
                 if (!reconnectAttempted && adapter && typeof adapter.ensureConnectionReady === 'function') {
+                    // El contacto se va a reintentar de todos modos: sin campaña en marcha no se espera la reconexión.
+                    if (!control.canAttempt()) throw sendInterruptedError();
                     reconnectAttempted = true;
                     logger?.info(`${logPrefix}: Session closed detected, attempting silent reconnection...`);
                     console.log(`whatsapp-logic: ${logPrefix} - Attempting silent reconnection...`);
 
-                    const reconnected = await adapter.ensureConnectionReady(45000);
+                    const reconnected = await guarded(adapter.ensureConnectionReady(45000), 45000 + ADAPTER_RECONNECT_MARGIN_MS, false);
 
                     if (reconnected) {
                         logger?.info(`${logPrefix}: Silent reconnection successful, retrying send...`);
@@ -985,6 +1084,14 @@ async function sendMessageWithRetries(phoneNumber, message, mediaPath = null, ma
 
             // Media that times out is NOT retried: the upload may already have completed on
             // WhatsApp's side, so retrying would deliver the same file again. Fail clearly instead.
+            // Same for text: WhatsApp may have received it and only the confirmation was lost.
+            if (error.isTimeout && !mediaPath) {
+                logger?.error(`${logPrefix}: Text send timed out; NOT retrying to avoid duplicate delivery`);
+                const unconfirmedError = new Error(`SEND_UNCONFIRMED: ${error.message}`);
+                unconfirmedError.isTimeout = true;
+                unconfirmedError.errorClass = ERROR_CLASSES.TIMEOUT;
+                throw unconfirmedError;
+            }
             if (error.isTimeout && mediaPath) {
                 logger?.error(`${logPrefix}: Media send timed out; NOT retrying to avoid duplicate delivery`);
                 const mediaTimeoutError = new Error(`MEDIA_TIMEOUT: ${error.message}`);
@@ -995,9 +1102,13 @@ async function sendMessageWithRetries(phoneNumber, message, mediaPath = null, ma
 
             // Exponential backoff
             if (attempt < maxRetries) {
-                const delayTime = 2000 * Math.pow(2, attempt - 1);
+                const delayTime = scaledMs(2000 * Math.pow(2, attempt - 1));
                 logger?.info(`${logPrefix}: Esperando ${delayTime}ms antes del siguiente intento`);
-                await delay(delayTime);
+                const retryAt = Date.now() + delayTime;
+                while (Date.now() < retryAt) {
+                    if (!control.canAttempt()) throw sendInterruptedError();
+                    await control.sleep(retryAt - Date.now());
+                }
             }
         }
     }
@@ -1053,7 +1164,7 @@ async function sendCampaignStartNotification(supervisorNumbers, totalContacts, l
 
     logger?.info(`${logPrefix}: Sending start notifications to ${supervisorNumbers.length} supervisors`);
 
-    const startMessage = `🚀 CAMPAÑA INICIADA\n\n📊 Total de contactos: ${totalContacts}\n⏰ Inicio: ${new Date().toLocaleString()}`;
+    const startMessage = `Campaña iniciada\nContactos: ${totalContacts}\nInicio: ${new Date().toLocaleString()}`;
 
     let successCount = 0;
 
@@ -1091,6 +1202,8 @@ async function sendCampaignStartNotification(supervisorNumbers, totalContacts, l
 function restartSendingFromState(persistedCampaign, callbackProgress, logCallback, countdownCallback = null) {
     console.log("whatsapp-logic: Restarting sending process from persisted state.");
 
+    revokeActiveRun();
+
     campaignState.id = persistedCampaign.id || `campaign-${Date.now()}`;
     campaignState.status = 'paused';
     campaignState.config = persistedCampaign.config;
@@ -1102,6 +1215,18 @@ function restartSendingFromState(persistedCampaign, callbackProgress, logCallbac
     campaignState.logCallback = logCallback;
     campaignState.countdownCallback = countdownCallback;
 
+    // La app se cerró con un envío en curso: ese contacto pudo recibirlo, no se reenvía.
+    const pending = campaignState.pendingSend;
+    campaignState.pendingSend = null;
+    if (pending && pending.index === campaignState.config.currentIndex && pending.index < campaignState.totalContacts) {
+        recordContactNotDelivered(pending.index, pending.numero, UNCONFIRMED_SEND_REASON, 'failed');
+        recordErrorClass(ERROR_CLASSES.TIMEOUT);
+        logger?.warn(`Campaign Restore: send to contact ${pending.index} was in progress when the app closed; not resending`);
+        if (logCallback) {
+            logCallback(`[${pending.index + 1}] ${pending.numero}: la app se cerró mientras se enviaba. No se reenvía; revisalo en el teléfono.`);
+        }
+    }
+
     setCountdownState('idle');
 
     console.log("whatsapp-logic: Campaign state restored - Total contacts:", campaignState.totalContacts, "Current index:", campaignState.config.currentIndex);
@@ -1109,59 +1234,182 @@ function restartSendingFromState(persistedCampaign, callbackProgress, logCallbac
     notifyProgress();
 }
 
+function launchSendingLoop(isNewCampaign) {
+    const run = createLoopRun();
+    activeRun = run;
+    runSendingLoop(run, isNewCampaign).catch((error) => {
+        logger?.error(`whatsapp-logic: send loop ended with an unhandled error: ${error.message}`);
+    });
+    return run.settled;
+}
+
 /**
- * Start or resume sending messages
+ * Start a new campaign (campaignId null) or make sure an existing one is sending.
+ * The returned promise resolves when the loop first comes to rest: parked in a pause, or finished.
  */
-async function startSending(config, callbackProgress, logCallback, initialStartIndex = 0, campaignId = null, countdownCallback = null) {
-    // Prevent starting a new campaign if one is already active
-    if (!campaignId && ['running', 'pausing', 'stopping'].includes(campaignState.status)) {
-        const message = `whatsapp-logic: Cannot start new campaign while another is active (status: ${campaignState.status})`;
-        console.warn(message);
-        if (logCallback) {
-            logCallback(`Error: No se puede iniciar una nueva campaña hasta que la actual se detenga por completo.`);
+function startSending(config, callbackProgress, logCallback, initialStartIndex = 0, campaignId = null, countdownCallback = null) {
+    if (campaignId) {
+        if (campaignState.id !== campaignId) {
+            console.warn(`whatsapp-logic: Cannot resume campaign ${campaignId}: it is not the campaign in memory`);
+            return Promise.resolve();
         }
-        return;
-    }
-
-    // Create a new AbortController for this campaign
-    // This allows us to cancel any pending async operations when the campaign is stopped or cleared
-    if (campaignAbortController) {
-        console.log("whatsapp-logic: Aborting previous campaign's pending operations...");
-        campaignAbortController.abort();
-    }
-    campaignAbortController = new AbortController();
-
-    // Start each send loop with a clean ban-risk monitor (throttling/auto-pause counters)
-    resetRiskMonitor();
-
-    // Initialize state for new campaign
-    if (!campaignId) {
-        campaignState.id = `campaign-${Date.now()}`;
-        campaignState.status = 'running';
-        campaignState.config = config;
-        campaignState.progressCallback = callbackProgress;
-        campaignState.logCallback = logCallback;
-        campaignState.countdownCallback = countdownCallback;
-        campaignState.config.currentIndex = initialStartIndex > 0 ? initialStartIndex : (config.currentIndex > 0 ? config.currentIndex : 0);
-        campaignState.sentCount = 0;
-        Object.assign(campaignState, createCampaignCounters());
-        campaignState.contacts = [];
-        campaignState.totalContacts = 0;
-        setCountdownState('sending');
-    } else {
-        // Resume existing campaign
-        campaignState.id = campaignId;
-        campaignState.status = 'running';
-
         if (callbackProgress) campaignState.progressCallback = callbackProgress;
         if (logCallback) campaignState.logCallback = logCallback;
         if (countdownCallback) campaignState.countdownCallback = countdownCallback;
-
-        setCountdownState('sending');
+        if (campaignState.status === 'paused') resumeSending(campaignId);
+        return activeRun ? activeRun.settled : Promise.resolve();
     }
 
-    // Store the current campaign ID for validation in async operations
-    const currentCampaignId = campaignState.id;
+    // Se decide antes de tocar nada: rechazar un segundo inicio no puede frenar a la campaña en marcha.
+    if (['running', 'pausing', 'stopping'].includes(campaignState.status)) {
+        console.warn(`whatsapp-logic: Cannot start new campaign while another is active (status: ${campaignState.status})`);
+        if (logCallback) {
+            logCallback('Esperá a que la campaña actual se detenga para iniciar otra.');
+        }
+        return Promise.resolve();
+    }
+
+    revokeActiveRun();
+    resetRiskMonitor();
+
+    campaignState.id = `campaign-${Date.now()}`;
+    campaignState.status = 'running';
+    campaignState.config = config;
+    campaignState.progressCallback = callbackProgress;
+    campaignState.logCallback = logCallback;
+    campaignState.countdownCallback = countdownCallback;
+    campaignState.config.currentIndex = initialStartIndex > 0 ? initialStartIndex : (config.currentIndex > 0 ? config.currentIndex : 0);
+    campaignState.sentCount = 0;
+    Object.assign(campaignState, createCampaignCounters());
+    campaignState.contacts = [];
+    campaignState.totalContacts = 0;
+    setCountdownState('sending');
+
+    return launchSendingLoop(true);
+}
+
+/**
+ * Vida de un lazo: envía los contactos y deja la campaña en un estado final.
+ * Un lazo anulado sale sin tocar nada: el estado ya es de quien lo anuló.
+ */
+async function runSendingLoop(run, isNewCampaign) {
+    try {
+        const completed = await sendContacts(run, isNewCampaign);
+        if (run.cancelled) return;
+
+        if (completed) {
+            campaignState.status = 'finished';
+            setLastEvent('finished');
+            logger?.info(`Campaign Finished: sent ${campaignState.sentCount}, failed ${campaignState.failedCount}, skipped ${campaignState.skippedCount}`);
+            if (campaignState.logCallback) campaignState.logCallback(`Campaña terminada. Enviados: ${campaignState.sentCount} de ${campaignState.totalContacts}`);
+
+            // Send final notification to supervisors
+            const { supervisorNumbers } = campaignState.config;
+            if (supervisorNumbers && supervisorNumbers.length > 0) {
+                const finalMessage = `Campaña finalizada\nMensajes enviados: ${campaignState.sentCount}`;
+                for (const supNum of supervisorNumbers) {
+                    try {
+                        const notified = await run.untilExit(safeRetryOperation(
+                            async () => await adapter.sendTextMessage(supNum, finalMessage),
+                            3,
+                            2000,
+                            `final-notification-${supNum}`
+                        ));
+                        if (notified.interrupted) break;
+                    } catch (finalError) {
+                        logger?.error(`Final Notification Error: ${finalError.message}`);
+                    }
+                }
+            }
+        }
+    } catch (error) {
+        if (!run.cancelled) {
+            console.error("whatsapp-logic: CRITICAL Error during message sending:", error.message);
+            logger?.error(`whatsapp-logic: CRITICAL ERROR during sending: ${error.message}`);
+            if (campaignState.logCallback) campaignState.logCallback('La campaña se detuvo por un error. Si se repite, usá «Enviar diagnóstico».');
+            campaignState.status = 'stopped';
+            setLastEvent('stopped');
+        }
+    } finally {
+        if (activeRun === run) activeRun = null;
+        if (!run.cancelled) {
+            // Sin lazo no puede quedar «en marcha» ni «deteniendo».
+            if (campaignState.status !== 'finished') campaignState.status = 'stopped';
+            console.log(`whatsapp-logic: Sending process has finished with status: ${campaignState.status}.`);
+            try {
+                notifyProgress();
+            } catch (notifyError) {
+                logger?.error(`whatsapp-logic: progress callback failed at loop end: ${notifyError.message}`);
+            }
+        }
+        run.markSettled();
+    }
+}
+
+async function parkWhilePaused(run) {
+    console.log("whatsapp-logic: Sending paused. Waiting for resume...");
+    run.parked = true;
+    try {
+        if (campaignState.countdownState.type !== 'idle') setCountdownState('idle');
+        notifyProgress();
+        run.markSettled();
+        while (!run.cancelled && campaignState.status === 'paused') {
+            await run.sleep(Infinity);
+        }
+    } finally {
+        run.parked = false;
+    }
+}
+
+async function loadContacts(run, isNewCampaign, logCallback) {
+    const excelPath = campaignState.config.excelPath;
+    console.log(`whatsapp-logic: Reading Excel file: ${excelPath}`);
+    logger?.info('whatsapp-logic: Loading contacts from Excel file');
+
+    const datos = await safeReadExcelFile(excelPath, 3);
+    if (run.cancelled) return;
+    console.log(`whatsapp-logic: Data loaded from Excel: ${datos.length} rows.`);
+    logger?.info(`whatsapp-logic: Loaded ${datos.length} contacts from Excel file`);
+
+    campaignState.contacts = datos;
+    campaignState.totalContacts = datos.length;
+
+    notifyProgress();
+    if (run.exitRequested) return;
+
+    // Send supervisor notifications for new campaigns only
+    const { supervisorNumbers } = campaignState.config;
+    if (isNewCampaign && supervisorNumbers && supervisorNumbers.length > 0) {
+        try {
+            const notification = await run.untilExit(sendCampaignStartNotification(
+                supervisorNumbers,
+                campaignState.totalContacts,
+                logCallback
+            ));
+            if (!run.cancelled && !notification.interrupted && notification.value) {
+                logger?.info(`Campaign Start: Supervisor notifications sent successfully`);
+            }
+        } catch (notificationError) {
+            logger?.error(`Campaign Start: Error sending supervisor notifications: ${notificationError.message}`);
+        }
+    } else if (!isNewCampaign) {
+        logger?.info(`Campaign Start: Skipping notifications for resumed campaign ${campaignState.id}`);
+        console.log("whatsapp-logic: Skipping notifications for resumed campaign");
+    }
+
+    if (!run.cancelled) {
+        logger?.info(`whatsapp-logic: Starting message sending loop from index ${campaignState.config.currentIndex} to ${campaignState.totalContacts - 1}`);
+    }
+}
+
+/**
+ * Recorre los contactos desde el avance guardado.
+ * Devuelve true si no queda ninguno por procesar y false si tuvo que salir antes.
+ */
+async function sendContacts(run, isNewCampaign) {
+    const logCallback = (line) => {
+        if (!run.cancelled && campaignState.logCallback) campaignState.logCallback(line);
+    };
 
     console.log(`whatsapp-logic: startSending initiated for campaign ${campaignState.id}.`);
     console.log(`whatsapp-logic: Current config:`, JSON.stringify(campaignState.config, null, 2));
@@ -1179,12 +1427,11 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
                     const sizeMB = (sizeBytes / (1024 * 1024)).toFixed(1);
                     const limitMB = Math.round(limit / (1024 * 1024));
                     logger?.error(`Campaign Start: Media too large (${sizeMB}MB > ${limitMB}MB), aborting before send`);
-                    if (logCallback) logCallback(`El archivo multimedia (${sizeMB} MB) supera el límite de WhatsApp (~${limitMB} MB). Usa un archivo más pequeño y vuelve a iniciar la campaña.`);
+                    logCallback(`El archivo adjunto pesa ${sizeMB} MB y WhatsApp acepta hasta ${limitMB} MB. Elegí uno más liviano y volvé a iniciar la campaña.`);
                     campaignState.status = 'stopped';
                     setLastEvent('stopped');
                     setCountdownState('idle');
-                    notifyProgress();
-                    return;
+                    return false;
                 }
             }
         } catch (sizeErr) {
@@ -1192,357 +1439,245 @@ async function startSending(config, callbackProgress, logCallback, initialStartI
         }
     }
 
-    // Wait for client to be ready
-    console.log("whatsapp-logic: Waiting for client to be ready...");
-    await waitForClientReady();
-    console.log("whatsapp-logic: Client is ready. Proceeding with sending.");
+    // El tope del lazo es el único lugar que decide entre salir, estacionarse o seguir:
+    // toda espera interrumpida vuelve acá con `continue`.
+    let contactsLoaded = false;
+    for (;;) {
+        if (run.cancelled) return false;
 
-    try {
-        // Load contacts from Excel
-        const excelPath = campaignState.config.excelPath;
-        console.log(`whatsapp-logic: Reading Excel file: ${excelPath}`);
-
-        if (logCallback) logCallback(`whatsapp-logic: Loading contacts from Excel file: ${excelPath}`);
-
-        const datos = await safeReadExcelFile(excelPath, 3);
-        console.log(`whatsapp-logic: Data loaded from Excel: ${datos.length} rows.`);
-
-        if (logCallback) logCallback(`whatsapp-logic: Loaded ${datos.length} contacts from Excel file`);
-
-        campaignState.contacts = datos;
-        campaignState.totalContacts = datos.length;
-
-        notifyProgress();
-
-        // Send supervisor notifications for new campaigns only
-        const { supervisorNumbers } = campaignState.config;
-        if (!campaignId && supervisorNumbers && supervisorNumbers.length > 0) {
-            try {
-                const notificationSuccess = await sendCampaignStartNotification(
-                    supervisorNumbers,
-                    campaignState.totalContacts,
-                    logCallback
-                );
-
-                if (notificationSuccess) {
-                    logger?.info(`Campaign Start: Supervisor notifications sent successfully`);
-                }
-            } catch (notificationError) {
-                logger?.error(`Campaign Start: Error sending supervisor notifications: ${notificationError.message}`);
-            }
-        } else if (campaignId) {
-            logger?.info(`Campaign Start: Skipping notifications for resumed campaign ${campaignId}`);
-            console.log("whatsapp-logic: Skipping notifications for resumed campaign");
+        if (campaignState.status === 'stopping') {
+            console.log("whatsapp-logic: Sending process was stopped. Exiting loop.");
+            return false;
         }
 
-        if (logCallback) logCallback(`whatsapp-logic: Starting message sending loop from index ${campaignState.config.currentIndex} to ${campaignState.totalContacts - 1}`);
+        if (campaignState.status === 'paused') {
+            await parkWhilePaused(run);
+            if (!run.cancelled && campaignState.status === 'running') console.log("whatsapp-logic: Sending resumed.");
+            continue;
+        }
 
-        // Main sending loop
-        for (let i = campaignState.config.currentIndex; i < campaignState.totalContacts; i++) {
-            // Check if this campaign is still the active one (may have changed during await)
-            if (campaignState.id !== currentCampaignId) {
-                console.log(`whatsapp-logic: Campaign ID changed from ${currentCampaignId} to ${campaignState.id}. Exiting loop.`);
-                break;
+        if (campaignState.status !== 'running') return false;
+
+        if (!contactsLoaded) {
+            // Se consulta el adaptador vigente en cada vuelta: una promesa de «listo» puede
+            // quedar huérfana cuando el cliente se reinicia o se cierra la sesión.
+            if (!(adapter && adapter.isAuthenticated())) {
+                await run.sleep(CLIENT_READY_POLL_MS);
+                continue;
             }
+            await loadContacts(run, isNewCampaign, logCallback);
+            contactsLoaded = true;
+            continue;
+        }
 
-            // Check if abort was signaled
-            if (campaignAbortController && campaignAbortController.signal.aborted) {
-                console.log(`whatsapp-logic: Abort signal received for campaign ${currentCampaignId}. Exiting loop.`);
-                break;
-            }
+        const i = campaignState.config.currentIndex;
+        if (!(i < campaignState.totalContacts)) return true;
 
-            campaignState.config.currentIndex = i;
+        // Get current config values
+        const {
+            message, mediaPath, messageType, pausaCada,
+            pausaMinima, pausaMaxima, sendDelay, maxRetries, timeout, countryCode,
+            validateNumbers
+        } = campaignState.config;
 
-            // Handle pausing
-            if (campaignState.status === 'paused') {
-                console.log("whatsapp-logic: Sending paused. Waiting for resume...");
+        const dato = campaignState.contacts[i];
+        const numeroKey = Object.keys(dato).find(key => key.toLowerCase() === 'numero');
+        const numero = numeroKey ? dato[numeroKey] : undefined;
+
+        console.log(`whatsapp-logic: DEBUG - Contacto actual (index ${i}):`, JSON.stringify(dato, null, 2));
+        console.log(`whatsapp-logic: DEBUG - Mensaje original:`, message);
+
+        if (!(numero && numero.toString().length > 6)) {
+            console.log(`El contacto ${numero} es invalido, no se le envió mensaje`);
+            logCallback(`[${i + 1}] Número inválido o vacío, se omitió`);
+            recordContactNotDelivered(i, numero, SKIP_REASONS.INVALID_NUMBER, 'skipped');
+            notifyProgress();
+            continue;
+        }
+
+        // Validate the number is registered on WhatsApp before sending (anti-ban).
+        // Sending to non-existent numbers is a strong ban signal. Enabled by default;
+        // set config.validateNumbers === false to disable. Fails open on check errors
+        // so a transient connectivity problem never drops a valid contact.
+        if (validateNumbers !== false && adapter && typeof adapter.checkNumberRegistered === 'function') {
+            const lookup = await run.untilExit(
+                adapter.checkNumberRegistered(numero, countryCode),
+                ADAPTER_CALL_MAX_MS,
+                { exists: true, checked: false }
+            );
+            if (lookup.interrupted || run.cancelled) continue;
+            const { exists, checked } = lookup.value;
+            if (checked && !exists) {
+                logger?.info(`Number Validation: ${numero} is not registered on WhatsApp (index ${i}), skipping`);
+                logCallback(`[${i + 1}] ${numero}: no tiene WhatsApp, se omitió`);
+                recordContactNotDelivered(i, numero, SKIP_REASONS.NOT_ON_WHATSAPP, 'skipped');
                 notifyProgress();
-                await new Promise(resolve => {
-                    campaignState.resumePromiseResolver = resolve;
-                });
+                // Brief spacing before the next onWhatsApp lookup (skipped on the last contact).
+                const isLastContact = (i === campaignState.totalContacts - 1);
+                if (!isLastContact) {
+                    const riskCfg = getRiskConfig();
+                    await controlledDelay(tiempoAleatorio(riskCfg.skipSpacingMinMs, riskCfg.skipSpacingMaxMs), 'send', run);
+                }
+                continue;
+            }
+            if (!checked) {
+                logger?.warn(`Number Validation: Could not verify ${numero} (index ${i}), proceeding with send (fail-open)`);
+            }
+        }
 
-                // After resume, check again if the campaign is still valid
-                if (campaignState.id !== currentCampaignId) {
-                    console.log(`whatsapp-logic: Campaign ID changed after resume. Exiting loop.`);
-                    break;
+        const sendControl = {
+            // Un intento solo sale con la campaña en marcha y el lazo vigente.
+            canAttempt: () => !run.cancelled && campaignState.status === 'running',
+            // Queda guardado justo antes de cada intento: si la app se cierra antes de saber
+            // el resultado, al reabrir este contacto no se reenvía (podría haberlo recibido).
+            markAttempt: () => {
+                campaignState.pendingSend = { index: i, numero: String(numero) };
+                notifyProgress();
+            },
+            // WhatsApp respondió con un error: ese intento no llegó, así que mientras se
+            // espera para reintentar la marca no debe quedar guardada.
+            attemptFailed: () => {
+                if (run.cancelled || !campaignState.pendingSend) return;
+                campaignState.pendingSend = null;
+                notifyProgress();
+            },
+            sleep: run.sleep,
+            untilExit: run.untilExit
+        };
+
+        let sendError = null;
+        const sendStartTime = Date.now();
+        try {
+            // Process message variables
+            const processedMessage = processMessageVariables(message, dato);
+            console.log(`whatsapp-logic: DEBUG - Mensaje procesado:`, processedMessage);
+
+            logger?.info(`Message Send: Attempting to send message to ${numero} (index ${i})`);
+
+            // Send message based on type
+            if (messageType == 1) {
+                await sendMessageWithRetries(numero, processedMessage, null, maxRetries, timeout, countryCode, sendControl);
+            } else if (messageType == 2) {
+                await sendMessageWithRetries(numero, processedMessage, mediaPath, maxRetries, timeout, countryCode, sendControl);
+            }
+        } catch (error) {
+            sendError = error;
+        }
+
+        // The campaign may have been cleared/replaced during the send await; bail before
+        // mutating stale/new state (prevents NaN currentIndex and cross-campaign corruption).
+        if (run.cancelled) return false;
+
+        // No salió ningún intento con resultado pendiente: el contacto sigue en su lugar.
+        if (sendError && sendError.interrupted) continue;
+
+        campaignState.pendingSend = null;
+
+        if (!sendError) {
+            logger?.info(`Message Send: Successfully sent message to ${numero} in ${Date.now() - sendStartTime}ms`);
+
+            logCallback(`[${i + 1}] ${numero}: enviado`);
+            campaignState.sentCount++;
+            campaignState.config.currentIndex = i + 1;
+            recordSendSuccess();
+            if (applyRestrictionAfterSuccess().cleared) {
+                logger?.info('Message Send: WhatsApp accepted a message again, restriction notice cleared');
+            }
+            notifyProgress();
+        } else {
+            logger?.error(`Message Send: Failed to send message to ${numero}: ${sendError.message}`);
+            console.error(`whatsapp-logic: Failed to send message to ${numero}:`, sendError.message);
+
+            const errorClass = classifySendError(sendError);
+            recordErrorClass(errorClass);
+
+            // Handle WhatsApp rate-limiting (anti-ban): cool down, and auto-pause if sustained.
+            // The contact is retried, so it is not counted as failed.
+            if (errorClass === ERROR_CLASSES.RATE_LIMIT) {
+                recordSendFailure(true);
+                logger?.warn(`Message Send: RATE LIMIT detected (consecutive: ${riskMonitor.consecutiveRateLimits})`);
+
+                if (shouldAutoPauseForRisk()) {
+                    logger?.error(`Message Send: Auto-pausing campaign - sustained WhatsApp rate limiting`);
+                    logCallback('Campaña pausada: WhatsApp limitó los envíos varias veces seguidas. Reanudá más tarde.');
+                    autoPauseCampaign('paused_rate_limit');
+                    continue;
                 }
 
-                console.log("whatsapp-logic: Sending resumed.");
-                i = campaignState.config.currentIndex - 1;
+                const cooldownMs = getRateLimitCooldownMs();
+                notifyProgress();
+                logCallback(`WhatsApp limitó los envíos. Se reintenta ${numero} en ${formatearTiempo(cooldownMs)}.`);
+                const cooled = await controlledDelay(cooldownMs, 'pause', run);
+                if (cooled) setCountdownState('sending');
+                // The same contact is retried: the progress index did not move.
                 continue;
             }
 
-            // Handle stopping
-            if (campaignState.status === 'stopping') {
-                console.log("whatsapp-logic: Sending process was stopped. Exiting loop.");
-                break;
-            }
+            // Handle session closed error: the contact is retried after reconnecting,
+            // so it is not counted as failed.
+            if (errorClass === ERROR_CLASSES.SESSION_CLOSED) {
+                logger?.error(`Message Send: SESSION CLOSED - Pausing campaign automatically`);
 
-            // Get current config values
-            const {
-                message, mediaPath, messageType, pausaCada,
-                pausaMinima, pausaMaxima, sendDelay, maxRetries, timeout, countryCode,
-                validateNumbers
-            } = campaignState.config;
+                logCallback('Campaña pausada: se perdió la conexión con WhatsApp. Cuando se conecte, tocá «Reanudar».');
 
-            const dato = campaignState.contacts[i];
-            const numeroKey = Object.keys(dato).find(key => key.toLowerCase() === 'numero');
-            const numero = numeroKey ? dato[numeroKey] : undefined;
-
-            console.log(`whatsapp-logic: DEBUG - Contacto actual (index ${i}):`, JSON.stringify(dato, null, 2));
-            console.log(`whatsapp-logic: DEBUG - Mensaje original:`, message);
-
-            if (numero && numero.toString().length > 6) {
-                // Validate the number is registered on WhatsApp before sending (anti-ban).
-                // Sending to non-existent numbers is a strong ban signal. Enabled by default;
-                // set config.validateNumbers === false to disable. Fails open on check errors
-                // so a transient connectivity problem never drops a valid contact.
-                if (validateNumbers !== false && adapter && typeof adapter.checkNumberRegistered === 'function') {
-                    const { exists, checked } = await adapter.checkNumberRegistered(numero, countryCode);
-                    if (checked && !exists) {
-                        logger?.info(`Number Validation: ${numero} is not registered on WhatsApp (index ${i}), skipping`);
-                        if (logCallback) logCallback(`[${i + 1}] - El número ${numero} no está en WhatsApp, omitido`);
-                        recordContactNotDelivered(i, numero, SKIP_REASONS.NOT_ON_WHATSAPP, 'skipped');
-                        notifyProgress();
-                        // Brief, abort-aware spacing before the next onWhatsApp lookup (skipped on the
-                        // last contact). Uses controlledDelay so stop/pause/clear are honored immediately,
-                        // exactly like the inter-message send delays.
-                        const isLastContact = (i === campaignState.totalContacts - 1);
-                        if (!isLastContact) {
-                            const riskCfg = getRiskConfig();
-                            const skipDelayCompleted = await controlledDelay(tiempoAleatorio(riskCfg.skipSpacingMinMs, riskCfg.skipSpacingMaxMs), 'send', currentCampaignId);
-                            if (!skipDelayCompleted) {
-                                console.log(`whatsapp-logic: Skip-spacing delay aborted for campaign ${currentCampaignId}. Exiting loop.`);
-                                break;
-                            }
-                        }
-                        continue;
-                    }
-                    if (!checked) {
-                        logger?.warn(`Number Validation: Could not verify ${numero} (index ${i}), proceeding with send (fail-open)`);
-                    }
+                if (!isStopRequested()) {
+                    campaignState.status = 'paused';
+                    setLastEvent('paused_session');
                 }
-
-                try {
-                    const sendStartTime = Date.now();
-
-                    // Process message variables
-                    let processedMessage = processMessageVariables(message, dato);
-                    console.log(`whatsapp-logic: DEBUG - Mensaje procesado:`, processedMessage);
-
-                    logger?.info(`Message Send: Attempting to send message to ${numero} (index ${i})`);
-
-                    // Send message based on type
-                    if (messageType == 1) {
-                        await sendMessageWithRetries(numero, processedMessage, null, maxRetries, timeout, countryCode);
-                    } else if (messageType == 2) {
-                        await sendMessageWithRetries(numero, processedMessage, mediaPath, maxRetries, timeout, countryCode);
-                    }
-
-                    // The campaign may have been cleared/replaced during the send await; bail before
-                    // mutating stale/new state (prevents NaN currentIndex and cross-campaign corruption).
-                    if (campaignState.id !== currentCampaignId) {
-                        console.log(`whatsapp-logic: Campaign changed during send (${currentCampaignId} -> ${campaignState.id}). Exiting loop.`);
-                        break;
-                    }
-
-                    logger?.info(`Message Send: Successfully sent message to ${numero} in ${Date.now() - sendStartTime}ms`);
-
-                    if (logCallback) logCallback(`[${i + 1}] - Mensaje a contacto ${numero} enviado`);
-                    campaignState.sentCount++;
-                    campaignState.config.currentIndex = i + 1;
-                    recordSendSuccess();
-                    if (applyRestrictionAfterSuccess().cleared) {
-                        logger?.info('Message Send: WhatsApp accepted a message again, restriction notice cleared');
-                    }
-                    notifyProgress();
-
-                } catch (sendError) {
-                    logger?.error(`Message Send: Failed to send message to ${numero}: ${sendError.message}`);
-                    console.error(`whatsapp-logic: Failed to send message to ${numero}:`, sendError.message);
-
-                    if (campaignState.id !== currentCampaignId) {
-                        console.log(`whatsapp-logic: Campaign changed during failed send (${currentCampaignId} -> ${campaignState.id}). Exiting loop.`);
-                        break;
-                    }
-
-                    const errorClass = classifySendError(sendError);
-                    recordErrorClass(errorClass);
-
-                    // Handle WhatsApp rate-limiting (anti-ban): cool down, and auto-pause if sustained.
-                    // The contact is retried, so it is not counted as failed.
-                    if (errorClass === ERROR_CLASSES.RATE_LIMIT) {
-                        recordSendFailure(true);
-                        logger?.warn(`Message Send: RATE LIMIT detected (consecutive: ${riskMonitor.consecutiveRateLimits})`);
-
-                        if (shouldAutoPauseForRisk()) {
-                            logger?.error(`Message Send: Auto-pausing campaign - sustained WhatsApp rate limiting`);
-                            if (logCallback) {
-                                logCallback(`WhatsApp está limitando la cuenta de forma sostenida. La campaña se pausó automáticamente para proteger la cuenta. Reanúdala más tarde.`);
-                            }
-                            autoPauseCampaign('paused_rate_limit');
-                            break;
-                        }
-
-                        const cooldownMs = getRateLimitCooldownMs();
-                        if (logCallback) {
-                            logCallback(`Límite de WhatsApp detectado. Enfriando ${formatearTiempo(cooldownMs)} antes de reintentar el contacto ${numero}...`);
-                        }
-                        const cooled = await controlledDelay(cooldownMs, 'pause', currentCampaignId);
-                        if (!cooled) {
-                            console.log(`whatsapp-logic: Rate-limit cooldown aborted for campaign ${currentCampaignId}. Exiting loop.`);
-                            break;
-                        }
-                        if (campaignState.status !== 'stopping') {
-                            setCountdownState('sending');
-                        }
-                        // Retry the same contact after the cooldown
-                        i--;
-                        continue;
-                    }
-
-                    // Handle session closed error: the contact is retried after reconnecting,
-                    // so it is not counted as failed.
-                    if (errorClass === ERROR_CLASSES.SESSION_CLOSED) {
-                        logger?.error(`Message Send: SESSION CLOSED - Pausing campaign automatically`);
-
-                        if (logCallback) {
-                            logCallback(`ERROR CRÍTICO: La sesión de WhatsApp se cerró inesperadamente`);
-                            logCallback(`La campaña se pausará automáticamente. Por favor, reconecte WhatsApp.`);
-                        }
-
-                        if (!isStopRequested()) {
-                            campaignState.status = 'paused';
-                            setLastEvent('paused_session');
-                        }
-                        notifyProgress();
-                        break;
-                    }
-
-                    // Final failure: the contact is not retried.
-                    const motivo = reasonFor(errorClass);
-                    recordContactNotDelivered(i, numero, motivo, 'failed');
-
-                    // Media (e.g. video) is intentionally not retried after a timeout in
-                    // sendMessageWithRetries (the upload may have completed). Surface it clearly.
-                    if (sendError.mediaTimeout) {
-                        if (logCallback) logCallback(`[${i + 1}] - El multimedia a ${numero} tardó demasiado; no se reintentó para evitar duplicados. Verifícalo manualmente.`);
-                    } else if (logCallback) {
-                        logCallback(`[${i + 1}] - No se pudo enviar el mensaje a ${numero}: ${motivo}`);
-                    }
-
-                    const restrictionDecision = applyRestrictionAfterError(errorClass);
-                    if (restrictionDecision.pause) {
-                        logger?.error(`Message Send: Auto-pausing campaign - WhatsApp is rejecting messages (${restrictionDecision.reason})`);
-                        if (logCallback) {
-                            logCallback(restrictionDecision.reason === 'restriction-active'
-                                ? 'WhatsApp volvió a rechazar el mensaje. La campaña sigue pausada.'
-                                : `WhatsApp está rechazando los mensajes (${RESTRICTION_STREAK_TO_PAUSE} seguidos). La campaña se pausó para no gastar contactos. Esperá entre 24 y 48 horas y comprobá desde el teléfono que podés enviar un mensaje normal antes de reanudar.`);
-                        }
-                        autoPauseCampaign('paused_restriction');
-                        break;
-                    }
-
-                    // Other send failure - track for adaptive throttling and auto-pause on a streak
-                    recordSendFailure(false);
-                    if (shouldAutoPauseForRisk()) {
-                        logger?.error(`Message Send: Auto-pausing campaign - too many consecutive failures`);
-                        if (logCallback) {
-                            logCallback(`Demasiados envíos fallidos consecutivos. La campaña se pausó automáticamente. Revisa la conexión y reanúdala.`);
-                        }
-                        autoPauseCampaign('paused_failures');
-                        break;
-                    }
-                    notifyProgress();
-                }
-
-                // Handle scheduled pause
-                const isLastMessage = (i === campaignState.totalContacts - 1);
-                if (campaignState.sentCount > 0 && campaignState.sentCount % pausaCada === 0 && !isLastMessage) {
-                    const tiempoPausa = tiempoAleatorio(pausaMinima * 60000, pausaMaxima * 60000);
-                    const tiempoFormateado = formatearTiempo(tiempoPausa);
-                    const pauseMessage = `- PAUSA AUTOMÁTICA: ${tiempoFormateado} | Enviados: ${campaignState.sentCount}`;
-                    if (logCallback) logCallback(`[${campaignState.config.currentIndex}] ${pauseMessage}`);
-                    const adjustedPauseTime = Math.max(2000, tiempoPausa - 2000);
-                    const delayCompleted = await controlledDelay(adjustedPauseTime, 'pause', currentCampaignId);
-
-                    // Check if the delay was aborted (campaign changed or stopped)
-                    if (!delayCompleted) {
-                        console.log(`whatsapp-logic: Automatic pause aborted for campaign ${currentCampaignId}. Exiting loop.`);
-                        break;
-                    }
-
-                    if (campaignState.status !== 'stopping') {
-                        setCountdownState('sending');
-                    }
-                } else if (!isLastMessage) {
-                    // Apply adaptive throttling: extend the gap when recent errors raise ban risk
-                    const throttleExtra = getThrottleExtraMs();
-                    if (throttleExtra > 0) {
-                        logger?.info(`Throttle: Adding ${throttleExtra}ms extra delay (level ${riskMonitor.throttleLevel}) due to recent errors`);
-                    }
-                    const delayCompleted = await controlledDelay(sendDelay * 1000 + throttleExtra, 'send', currentCampaignId);
-
-                    // Check if the delay was aborted (campaign changed or stopped)
-                    if (!delayCompleted) {
-                        console.log(`whatsapp-logic: Send delay aborted for campaign ${currentCampaignId}. Exiting loop.`);
-                        break;
-                    }
-                }
-
-            } else {
-                console.log(`El contacto ${numero} es invalido, no se le envió mensaje`);
-                if (logCallback) logCallback(`whatsapp-logic: Skipped invalid contact at index ${i}: ${numero}`);
-                recordContactNotDelivered(i, numero, SKIP_REASONS.INVALID_NUMBER, 'skipped');
                 notifyProgress();
+                continue;
             }
+
+            // Final failure: the contact is not retried.
+            const motivo = reasonFor(errorClass);
+            recordContactNotDelivered(i, numero, motivo, 'failed');
+
+            // Media (e.g. video) is intentionally not retried after a timeout in
+            // sendMessageWithRetries (the upload may have completed). Surface it clearly.
+            if (sendError.mediaTimeout) {
+                logCallback(`[${i + 1}] ${numero}: el archivo adjunto tardó demasiado. No se reintentó para no duplicarlo; revisá en el chat si llegó.`);
+            } else {
+                logCallback(`[${i + 1}] ${numero}: no se entregó (${motivo})`);
+            }
+
+            const restrictionDecision = applyRestrictionAfterError(errorClass);
+            if (restrictionDecision.pause) {
+                logger?.error(`Message Send: Auto-pausing campaign - WhatsApp is rejecting messages (${restrictionDecision.reason})`);
+                logCallback(restrictionDecision.reason === 'restriction-active'
+                    ? 'El primer mensaje tampoco se entregó. La campaña sigue pausada.'
+                    : `Campaña pausada: no se pudieron entregar ${RESTRICTION_STREAK_TO_PAUSE} mensajes seguidos. Revisá si WhatsApp restringió o bloqueó tu número; si no, puede que esos números no tengan WhatsApp.`);
+                autoPauseCampaign('paused_restriction');
+                continue;
+            }
+
+            // Other send failure - track for adaptive throttling and auto-pause on a streak
+            recordSendFailure(false);
+            if (shouldAutoPauseForRisk()) {
+                logger?.error(`Message Send: Auto-pausing campaign - too many consecutive failures`);
+                logCallback('Campaña pausada: fallaron varios envíos seguidos. Revisá tu conexión a internet y reanudá.');
+                autoPauseCampaign('paused_failures');
+                continue;
+            }
+            notifyProgress();
         }
 
-        // Campaign finished — only finalize if this loop still owns the active campaign
-        // (a clear/replace during the loop must not be flipped to 'finished').
-        if (campaignState.id === currentCampaignId && campaignState.status !== 'stopping' && campaignState.status !== 'paused') {
-            campaignState.status = 'finished';
-            setLastEvent('finished');
-            logger?.info(`Campaign Finished: sent ${campaignState.sentCount}, failed ${campaignState.failedCount}, skipped ${campaignState.skippedCount}`);
-            if (logCallback) logCallback(`whatsapp-logic: Campaign finished successfully. Total messages sent: ${campaignState.sentCount}`);
-
-            // Send final notification to supervisors
-            const { supervisorNumbers } = campaignState.config;
-            if (supervisorNumbers && supervisorNumbers.length > 0) {
-                const finalMessage = `🏁 CAMPAÑA FINALIZADA\n\n📊 Total de mensajes enviados: ${campaignState.sentCount}`;
-                for (const supNum of supervisorNumbers) {
-                    try {
-                        await safeRetryOperation(
-                            async () => await adapter.sendTextMessage(supNum, finalMessage),
-                            3,
-                            2000,
-                            `final-notification-${supNum}`
-                        );
-                    } catch (finalError) {
-                        logger?.error(`Final Notification Error: ${finalError.message}`);
-                    }
-                }
+        // Handle scheduled pause
+        const isLastMessage = (i === campaignState.totalContacts - 1);
+        if (campaignState.sentCount > 0 && campaignState.sentCount % pausaCada === 0 && !isLastMessage) {
+            const tiempoPausa = tiempoAleatorio(pausaMinima * 60000, pausaMaxima * 60000);
+            const tiempoFormateado = formatearTiempo(tiempoPausa);
+            logCallback(`Pausa programada de ${tiempoFormateado}. Enviados hasta ahora: ${campaignState.sentCount}`);
+            const adjustedPauseTime = Math.max(2000, tiempoPausa - 2000);
+            const pauseCompleted = await controlledDelay(adjustedPauseTime, 'pause', run);
+            if (pauseCompleted) setCountdownState('sending');
+        } else if (!isLastMessage) {
+            // Apply adaptive throttling: extend the gap when recent errors raise ban risk
+            const throttleExtra = getThrottleExtraMs();
+            if (throttleExtra > 0) {
+                logger?.info(`Throttle: Adding ${throttleExtra}ms extra delay (level ${riskMonitor.throttleLevel}) due to recent errors`);
             }
+            await controlledDelay(sendDelay * 1000 + throttleExtra, 'send', run);
         }
-
-    } catch (error) {
-        console.error("whatsapp-logic: CRITICAL Error during message sending:", error.message);
-        if (logCallback) logCallback(`whatsapp-logic: CRITICAL ERROR during sending: ${error.message}`);
-        if (campaignState.id === currentCampaignId) {
-            campaignState.status = 'stopped';
-            setLastEvent('stopped');
-        }
-    } finally {
-        if (campaignState.id === currentCampaignId && campaignState.status !== 'paused') {
-            if (campaignState.status === 'stopping') {
-                campaignState.status = 'stopped';
-            } else if (campaignState.status !== 'stopped' && campaignState.status !== 'finished') {
-                campaignState.status = 'finished';
-                setLastEvent('finished');
-            }
-        }
-        console.log(`whatsapp-logic: Sending process has finished with status: ${campaignState.status}.`);
-        notifyProgress();
     }
 }
 
@@ -1556,14 +1691,7 @@ function pauseSending(campaignId) {
         campaignState.status = 'paused';
         setLastEvent('paused_user');
         setCountdownState('idle');
-
-        // Abort the current controlledDelay so it stops immediately
-        // This prevents the old loop from continuing to send countdown updates
-        if (campaignAbortController) {
-            console.log("whatsapp-logic: Aborting pending async operations for pause...");
-            campaignAbortController.abort();
-            campaignAbortController = null;
-        }
+        if (activeRun) activeRun.poke();
 
         notifyProgress();
         console.log("whatsapp-logic: Campaign paused.");
@@ -1583,32 +1711,16 @@ function resumeSending(campaignId) {
     if (campaignState.id === campaignId && campaignState.status === 'paused') {
         campaignState.status = 'running';
         setCountdownState('sending');
+        // Cada reanudación arranca con el monitor de riesgo limpio, haya o no lazo vivo.
+        resetRiskMonitor();
 
-        if (campaignState.resumePromiseResolver) {
-            // The paused loop is still alive. pauseSending() aborted + nulled the controller,
-            // so recreate it before resuming; otherwise the next controlledDelay sees a null/aborted
-            // controller, returns immediately, and the loop terminates prematurely with unsent contacts.
-            if (!campaignAbortController || campaignAbortController.signal.aborted) {
-                campaignAbortController = new AbortController();
-            }
-            campaignState.resumePromiseResolver();
-            campaignState.resumePromiseResolver = null;
+        if (activeRun) {
+            // El lazo sigue vivo (estacionado, o todavía con un envío en curso): alcanza con
+            // dejar la campaña en marcha. Arrancar otro lazo acá duplicaría los envíos.
+            activeRun.poke();
         } else {
-            // No active sending loop - start a new one (startSending creates its own AbortController).
-            // Fire-and-forget, so attach a .catch to avoid an unhandled promise rejection if it throws
-            // (e.g. client not ready, Excel read failure).
             console.log("whatsapp-logic: No active sending loop found. Starting a new one from the persisted state.");
-            startSending(
-                campaignState.config,
-                campaignState.progressCallback,
-                campaignState.logCallback,
-                campaignState.config.currentIndex,
-                campaignState.id,
-                campaignState.countdownCallback
-            ).catch((err) => {
-                logger?.error(`resumeSending: fallback startSending failed: ${err.message}`);
-                console.error('whatsapp-logic: resumeSending fallback startSending failed:', err.message);
-            });
+            launchSendingLoop(false);
         }
 
         notifyProgress();
@@ -1626,30 +1738,32 @@ function resumeSending(campaignId) {
 function stopSending(campaignId) {
     console.log("whatsapp-logic: Stopping sending...");
 
-    if (campaignState.id === campaignId) {
-        campaignState.status = 'stopping';
-        setLastEvent('stopped');
-        setCountdownState('idle');
+    if (!campaignState.id || campaignState.id !== campaignId) {
+        console.log("whatsapp-logic: Cannot stop - campaign ID mismatch");
+        return false;
+    }
 
-        // Abort any pending async operations
-        if (campaignAbortController) {
-            console.log("whatsapp-logic: Aborting pending async operations...");
-            campaignAbortController.abort();
-            campaignAbortController = null;
-        }
-
-        if (campaignState.resumePromiseResolver) {
-            campaignState.resumePromiseResolver();
-            campaignState.resumePromiseResolver = null;
-        }
-
-        notifyProgress();
-        console.log("whatsapp-logic: Campaign stopping...");
+    if (['stopping', 'stopped', 'finished'].includes(campaignState.status)) {
         return true;
     }
 
-    console.log("whatsapp-logic: Cannot stop - campaign ID mismatch");
-    return false;
+    setLastEvent('stopped');
+    setCountdownState('idle');
+
+    if (activeRun && !activeRun.parked) {
+        // El lazo puede tener un envío en curso: sale él, después de anotar ese resultado.
+        campaignState.status = 'stopping';
+        activeRun.requestExit();
+        console.log("whatsapp-logic: Campaign stopping...");
+    } else {
+        // Estacionado o sin lazo no hay nada en curso que esperar.
+        revokeActiveRun();
+        campaignState.status = 'stopped';
+        console.log("whatsapp-logic: Campaign stopped.");
+    }
+
+    notifyProgress();
+    return true;
 }
 
 /**
@@ -1658,19 +1772,7 @@ function stopSending(campaignId) {
 function clearCampaign() {
     console.log("whatsapp-logic: Clearing campaign state...");
 
-    // Abort any pending async operations from the previous campaign
-    if (campaignAbortController) {
-        console.log("whatsapp-logic: Aborting pending async operations...");
-        campaignAbortController.abort();
-        campaignAbortController = null;
-    }
-
-    // Resolve any pending resume promise to unblock the loop
-    if (campaignState.resumePromiseResolver) {
-        console.log("whatsapp-logic: Resolving pending resume promise...");
-        campaignState.resumePromiseResolver();
-        campaignState.resumePromiseResolver = null;
-    }
+    revokeActiveRun();
 
     // Clear ban-risk monitor counters
     resetRiskMonitor();
@@ -1700,7 +1802,8 @@ function getCampaignStatus() {
         stats: campaignState.stats,
         lastEvent: campaignState.lastEvent,
         restriction: campaignState.restriction,
-        restrictionStreak: campaignState.restrictionStreak
+        restrictionStreak: campaignState.restrictionStreak,
+        pendingSend: campaignState.pendingSend
     };
 }
 
@@ -1931,11 +2034,8 @@ async function performEmergencyCleanup(reason = 'emergency') {
     try {
         // Stop any ongoing campaigns
         if (campaignState.status === 'running' || campaignState.status === 'pausing') {
+            revokeActiveRun();
             campaignState.status = 'stopped';
-            if (campaignState.resumePromiseResolver) {
-                campaignState.resumePromiseResolver();
-                campaignState.resumePromiseResolver = null;
-            }
         }
 
         // Destroy client
@@ -2104,6 +2204,8 @@ module.exports = {
     setLogger,
     // Tests only
     setAdapterForTesting,
+    enableTestMode,
+    getTestMode,
     // Legacy compatibility (Puppeteer-related, now no-ops)
     safeLogoutWithEBUSYHandling,
     forceReleaseChromeProcesses,

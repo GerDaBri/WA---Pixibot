@@ -34,7 +34,7 @@ const FilePreview = ({ filePath }) => {
     const src = `app://${encodeURIComponent(fileName)}`;
 
     if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg'].includes(fileExtension)) {
-        return <Image src={src} alt="Image Preview" style={{ maxWidth: '100%', maxHeight: '200px', objectFit: 'contain', borderRadius: 'var(--radius-md)' }} />;
+        return <Image src={src} alt="Vista previa de la imagen" style={{ maxWidth: '100%', maxHeight: '200px', objectFit: 'contain', borderRadius: 'var(--radius-md)' }} />;
     } else if (['mp4', 'webm', 'ogg'].includes(fileExtension)) {
         let mimeType = '';
         switch (fileExtension) {
@@ -53,17 +53,17 @@ const FilePreview = ({ filePath }) => {
         return (
             <video controls style={{ maxWidth: '100%', maxHeight: '200px', objectFit: 'contain', borderRadius: 'var(--radius-md)' }}>
                 <source src={src} type={mimeType} />
-                Your browser does not support the video tag.
+                No se puede mostrar el video.
             </video>
         );
     } else if (fileExtension === 'pdf') {
         return (
             <iframe
                 src={src}
-                title="PDF Preview"
+                title="Vista previa del PDF"
                 style={{ width: '100%', height: '200px', border: 'none', borderRadius: 'var(--radius-md)' }}
             >
-                <p>Your browser does not support iframes. You can <a href={src} target="_blank" rel="noopener noreferrer">download the PDF</a> instead.</p>
+                <p>No se puede mostrar el PDF. <a href={src} target="_blank" rel="noopener noreferrer">Descargarlo</a></p>
             </iframe>
         );
     } else {
@@ -74,7 +74,7 @@ const FilePreview = ({ filePath }) => {
                     <Folder20Regular style={{ marginRight: '6px', verticalAlign: 'middle' }} />
                     Archivo adjunto: {fileName}
                 </Text>
-                <Text size="small" style={{ display: 'block', marginTop: '8px', color: 'var(--text-color-secondary)' }}>No hay vista previa disponible para este tipo de archivo.</Text>
+                <Text size="small" style={{ display: 'block', marginTop: '8px', color: 'var(--text-color-secondary)' }}>Sin vista previa para este tipo de archivo.</Text>
                 <a href={src} target="_blank" rel="noopener noreferrer" style={{ display: 'block', marginTop: '12px', color: 'var(--primary-color)' }}>Descargar {fileName}</a>
             </div>
         );
@@ -371,11 +371,11 @@ function Step3_Send({ onBack, onNext, electronAPI, campaign, qrCodeData, session
         try {
             const result = await electronAPI.logout();
             if (!result || !result.success) {
-                alert(`Error al cerrar sesión: ${(result && result.error) || 'Error desconocido'}`);
+                alert('No se pudo cerrar la sesión de WhatsApp. Probá de nuevo.');
             }
         } catch (error) {
             console.error('Step3_Send: logout failed:', error);
-            alert(`Error al cerrar sesión: ${error?.message || 'Error desconocido'}`);
+            alert('No se pudo cerrar la sesión de WhatsApp. Probá de nuevo.');
         } finally {
             // Always clear the spinner. Previously it only reset when sessionStatus returned
             // to 'ready', but logout drops the status to 'initializing', leaving the button
@@ -420,22 +420,19 @@ function Step3_Send({ onBack, onNext, electronAPI, campaign, qrCodeData, session
 
                     {sessionStatus === 'initializing' && (
                         <div className={styles.centeredContent}>
-                            <Spinner size="huge" label="Conectando a WhatsApp..." />
-                            <Text>Inicializando cliente...</Text>
+                            <Spinner size="huge" label="Conectando con WhatsApp..." />
                         </div>
                     )}
 
                     {sessionStatus === 'qr_received' && qrCodeData && (
                         <div className={styles.qrContainer}>
-                            <Text weight="semibold" size={400}>Escanea el código QR con tu teléfono:</Text>
-                            <Image src={qrCodeData} alt="QR Code" className={styles.qrCode} />
+                            <Text weight="semibold" size={400}>Escaneá el código QR con tu teléfono</Text>
+                            <Image src={qrCodeData} alt="Código QR" className={styles.qrCode} />
                             <ol className={styles.instructionsList}>
-                                <li className={styles.instructionItem}>Abre WhatsApp en tu teléfono</li>
-                                <li className={styles.instructionItem}>Ve a Configuración {'>'} Dispositivos vinculados</li>
-                                <li className={styles.instructionItem}>Toca "Vincular un dispositivo"</li>
-                                <li className={styles.instructionItem}>Apunta tu teléfono a esta pantalla para escanear el código</li>
+                                <li className={styles.instructionItem}>En WhatsApp, entrá a Configuración, Dispositivos vinculados.</li>
+                                <li className={styles.instructionItem}>Tocá «Vincular un dispositivo» y apuntá a este código.</li>
                             </ol>
-                            <Spinner size="small" label="Esperando escaneo..." />
+                            <Spinner size="small" label="Esperando el escaneo..." />
                         </div>
                     )}
 
@@ -443,7 +440,7 @@ function Step3_Send({ onBack, onNext, electronAPI, campaign, qrCodeData, session
                         <div className={styles.centeredContent}>
                             <div className={`${styles.statusBadge} ${styles.statusSuccess}`}>
                                 <CheckmarkCircle20Filled />
-                                <span>Sesión Activa</span>
+                                <span>WhatsApp conectado</span>
                             </div>
                             {phoneNumber && (
                                 <div style={{ textAlign: 'center' }}>
@@ -451,9 +448,6 @@ function Step3_Send({ onBack, onNext, electronAPI, campaign, qrCodeData, session
                                     <div className={styles.phoneNumber}>{phoneNumber}</div>
                                 </div>
                             )}
-                            <Text style={{ textAlign: 'center', color: 'var(--text-color-secondary)' }}>
-                                Tu sesión de WhatsApp está lista para enviar mensajes
-                            </Text>
                             <Button
                                 appearance="secondary"
                                 onClick={handleLogout}
@@ -461,7 +455,7 @@ function Step3_Send({ onBack, onNext, electronAPI, campaign, qrCodeData, session
                                 className={styles.logoutButton}
                                 icon={<SignOut20Regular />}
                             >
-                                {isLoggingOut ? <><Spinner size="tiny" /> Cerrando Sesión...</> : 'Cerrar Sesión'}
+                                {isLoggingOut ? <><Spinner size="tiny" /> Cerrando sesión...</> : 'Cerrar sesión de WhatsApp'}
                             </Button>
                         </div>
                     )}
@@ -470,10 +464,10 @@ function Step3_Send({ onBack, onNext, electronAPI, campaign, qrCodeData, session
                         <div className={styles.centeredContent}>
                             <div className={`${styles.statusBadge} ${styles.statusError}`}>
                                 <DismissCircle20Filled />
-                                <span>Sesión Desconectada</span>
+                                <span>WhatsApp desconectado</span>
                             </div>
                             <Text style={{ textAlign: 'center', color: 'var(--text-color-secondary)' }}>
-                                La conexión con WhatsApp se ha perdido
+                                Se perdió la conexión con WhatsApp.
                             </Text>
                             {showReconnectButton && (
                                 <Button
@@ -494,10 +488,10 @@ function Step3_Send({ onBack, onNext, electronAPI, campaign, qrCodeData, session
                         <div className={styles.centeredContent}>
                             <div className={`${styles.statusBadge} ${styles.statusError}`}>
                                 <LockClosed20Regular />
-                                <span>Error de Autenticación</span>
+                                <span>No se pudo vincular WhatsApp</span>
                             </div>
                             <Text style={{ textAlign: 'center', color: 'var(--text-color-secondary)' }}>
-                                Por favor, intenta reconectar o reinicia la aplicación
+                                Tocá «Reconectar» o reiniciá la aplicación.
                             </Text>
                             {showReconnectButton && (
                                 <Button
@@ -532,7 +526,7 @@ function Step3_Send({ onBack, onNext, electronAPI, campaign, qrCodeData, session
                             <FilePreview filePath={campaign.config.mediaPath} />
                         )}
                         <div className={styles.messagePreview}>
-                            {previewMessage || 'El mensaje aparecerá aquí...'}
+                            {previewMessage || 'Acá vas a ver el mensaje.'}
                         </div>
                     </div>
 

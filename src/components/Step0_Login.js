@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Button, Input, Label, Spinner, Text, makeStyles, shorthands } from '@fluentui/react-components';
-import { Mail20Regular, LockClosed20Regular, Warning20Regular, CheckmarkCircle20Filled } from '@fluentui/react-icons';
+import { Mail20Regular, LockClosed20Regular, Warning20Regular, CheckmarkCircle20Filled, ArrowRight20Regular } from '@fluentui/react-icons';
 import logo from '../../assets/logos/logo-principal.png';
 import brandConfig from '../brandConfig';
 
@@ -179,25 +179,25 @@ function Step0_Login({ onLoginSuccess }) {
             }
 
             if (result.success) {
-                setMessage('Login successful!');
+                setMessage('Sesión iniciada.');
                 onLoginSuccess(result);
             } else {
                 // Handle specific error reasons
                 if (result.reason === 'suspended') {
-                    setError('Licencia suspendida - Contacte al administrador');
+                    setError('Tu licencia está suspendida. Contactá al administrador.');
                 } else if (result.reason === 'expired') {
-                    setError('Licencia expirada - Contacte al administrador');
+                    setError('Tu licencia está vencida. Contactá al administrador.');
                 } else if (result.reason === 'no_license_data') {
-                    setError('Licencia no encontrada - Verifique sus credenciales');
+                    setError('Esta cuenta no tiene una licencia. Contactá al administrador.');
                 } else if (result.reason === 'invalid_status') {
-                    setError('Licencia inválida - Contacte al administrador');
+                    setError('Tu licencia no está activa. Contactá al administrador.');
                 } else {
-                    setError(result.error || 'Login failed');
+                    setError(result.error || 'No se pudo iniciar sesión. Probá de nuevo.');
                 }
             }
         } catch (err) {
             console.error('Step0_Login: Login error:', err);
-            setError('Connection failed. Please check your internet connection.');
+            setError('No se pudo iniciar sesión. Probá de nuevo.');
         } finally {
             console.log('Step0_Login: Setting loading to false, inputs should be responsive again');
             setLoading(false);
@@ -279,7 +279,8 @@ function Step0_Login({ onLoginSuccess }) {
                             </>
                         ) : (
                             <>
-                                Iniciar Sesión →
+                                Iniciar sesión
+                                <ArrowRight20Regular style={{ marginLeft: '8px', verticalAlign: 'middle' }} />
                             </>
                         )}
                     </button>

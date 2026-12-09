@@ -6,7 +6,10 @@ import {
     Delete20Regular,
     DocumentAdd20Regular,
     Lightbulb20Regular,
-    Document20Regular
+    Document20Regular,
+    Checkmark20Filled,
+    Dismiss20Filled,
+    ArrowRight20Regular
 } from '@fluentui/react-icons';
 
 const useStyles = makeStyles({
@@ -244,7 +247,7 @@ function Step1_File({ onNext, initialConfig, electronAPI }) {
             if (file.name.endsWith('.xlsx') || file.name.endsWith('.xls')) {
                 await processFile(file.path);
             } else {
-                alert('Por favor, selecciona un archivo Excel (.xlsx o .xls)');
+                alert('Elegí un archivo Excel (.xlsx o .xls).');
             }
         }
     };
@@ -263,20 +266,20 @@ function Step1_File({ onNext, initialConfig, electronAPI }) {
 
             const templateResponse = await electronAPI.generateExcelTemplate();
             if (!templateResponse.success) {
-                alert('Error al generar la plantilla: ' + templateResponse.error);
+                alert('No se pudo crear la plantilla. Probá de nuevo.');
                 return;
             }
 
             const saveResponse = await electronAPI.saveExcelTemplate(savePath, templateResponse.buffer);
             if (!saveResponse.success) {
-                alert('Error al guardar la plantilla: ' + saveResponse.error);
+                alert('No se pudo guardar la plantilla. Probá de nuevo o elegí otra carpeta.');
                 return;
             }
 
-            alert('Plantilla guardada exitosamente en: ' + savePath);
+            alert('Plantilla guardada en: ' + savePath);
         } catch (error) {
             console.error('Error downloading template:', error);
-            alert('Error al guardar la plantilla: ' + error.message);
+            alert('No se pudo guardar la plantilla. Probá de nuevo o elegí otra carpeta.');
         }
     };
 
@@ -287,7 +290,7 @@ function Step1_File({ onNext, initialConfig, electronAPI }) {
                 if (response.success) {
                     if (!response.hasRequiredFields) {
                         const missingFields = response.missingFields.join(', ');
-                        alert(`Error: El archivo Excel no contiene los campos requeridos: ${missingFields}. Por favor, asegúrese de que el archivo tenga las columnas 'item' y 'numero'.`);
+                        alert(`Al Excel le faltan las columnas: ${missingFields}. Debe tener «item» y «numero».`);
                         return;
                     }
                     onNext({ excelPath: response.path, excelHeaders: response.headers });
@@ -312,7 +315,7 @@ function Step1_File({ onNext, initialConfig, electronAPI }) {
         <div className="step-container">
             <h2>Paso 1: Selección de Archivo</h2>
             <p className={styles.description}>
-                Sube tu archivo Excel con los contactos para la campaña. Asegúrate de que contenga las columnas requeridas: <strong>item</strong> y <strong>numero</strong>.
+                Subí el Excel con los contactos. Tiene que tener las columnas <strong>item</strong> y <strong>numero</strong>.
             </p>
 
             {!selectedFilePath ? (
@@ -328,8 +331,8 @@ function Step1_File({ onNext, initialConfig, electronAPI }) {
                     <div className={styles.dropZoneIcon}>
                         <DocumentAdd20Regular style={{ fontSize: '32px' }} />
                     </div>
-                        <div className={styles.dropZoneTitle}>Arrastra tu archivo aquí</div>
-                        <div className={styles.dropZoneText}>o haz clic para seleccionar</div>
+                        <div className={styles.dropZoneTitle}>Arrastrá tu archivo acá</div>
+                        <div className={styles.dropZoneText}>o hacé clic para elegirlo</div>
                         <Button appearance="primary" size="large">
                             Seleccionar Archivo Excel
                         </Button>
@@ -345,9 +348,9 @@ function Step1_File({ onNext, initialConfig, electronAPI }) {
                                 <Lightbulb20Regular style={{ fontSize: '24px' }} />
                             </div>
                             <div className={styles.templateText}>
-                                <div className={styles.templateTitle}>¿No tienes una plantilla?</div>
+                                <div className={styles.templateTitle}>¿No tenés una plantilla?</div>
                                 <div className={styles.templateDescription}>
-                                    Descarga nuestra plantilla de ejemplo con el formato correcto
+                                    Descargá una de ejemplo con el formato correcto
                                 </div>
                             </div>
                         </div>
@@ -407,7 +410,9 @@ function Step1_File({ onNext, initialConfig, electronAPI }) {
                                         <div className={styles.statCard}>
                                             <div className={styles.statLabel}>Estado</div>
                                             <div className={styles.statValue}>
-                                                {fileValidation.hasRequiredFields ? '✓' : '✗'}
+                                                {fileValidation.hasRequiredFields
+                                                    ? <Checkmark20Filled aria-label="Correcto" />
+                                                    : <Dismiss20Filled aria-label="Con errores" />}
                                             </div>
                                         </div>
                                     </div>
@@ -430,8 +435,10 @@ function Step1_File({ onNext, initialConfig, electronAPI }) {
                     size="large"
                     onClick={handleNext}
                     disabled={!selectedFilePath || !electronAPI || (fileValidation && !fileValidation.hasRequiredFields)}
+                    icon={<ArrowRight20Regular />}
+                    iconPosition="after"
                 >
-                    Siguiente →
+                    Siguiente
                 </Button>
             </div>
 

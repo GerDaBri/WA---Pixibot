@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
     getExcelHeaders: () => ipcRenderer.invoke('get-excel-headers'),
     getFirstExcelRow: () => ipcRenderer.invoke('get-first-excel-row'),
     getClientStatus: () => ipcRenderer.invoke('get-client-status'),
+    getTestMode: () => ipcRenderer.invoke('get-test-mode'),
 
     // Diagnóstico de envíos
     exportFailedContacts: () => ipcRenderer.invoke('export-failed-contacts'),

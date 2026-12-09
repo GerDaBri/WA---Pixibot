@@ -3,7 +3,7 @@ import { FluentProvider, webLightTheme, Spinner, Text, Dialog, DialogTrigger, Di
 import UpdateNotification from './components/UpdateNotification';
 import Sidebar from './components/Sidebar';
 import DiagnosticDialog from './components/DiagnosticDialog';
-import { Warning16Regular } from '@fluentui/react-icons';
+import { Warning16Regular, Beaker20Regular } from '@fluentui/react-icons';
 
 // Lazy load step components
 const Step0_Login = lazy(() => import('./components/Step0_Login'));
@@ -23,6 +23,13 @@ function App() {
     const [sessionStatus, setSessionStatus] = useState('initializing');
     const [logs, setLogs] = useState([]);
     const [isApiReady, setIsApiReady] = useState(false); // New state to track API readiness
+    const [isTestMode, setIsTestMode] = useState(false);
+
+    useEffect(() => {
+        window.electronAPI?.getTestMode?.()
+            .then((active) => setIsTestMode(active === true))
+            .catch((error) => console.error('App.js: no se pudo leer el modo prueba:', error));
+    }, []);
     
     // Update notification states
     const [updateStatus, setUpdateStatus] = useState('idle');
@@ -77,7 +84,7 @@ function App() {
                 setSessionStatus('ready');
                 setQrCodeData('');
                 console.log("✅ App.js: sessionStatus set to ready");
-                window.electronAPI.send('log-message', '🎉 App.js: ready event received, setting sessionStatus to ready');
+                window.electronAPI.send('log-message', 'App.js: ready event received, setting sessionStatus to ready');
             });
             window.electronAPI.on('auth-failure', () => {
                 console.log("App.js: 'auth-failure' event received - changing sessionStatus from", sessionStatus, "to 'auth_failure'");
@@ -239,20 +246,20 @@ function App() {
                             // Don't treat no_license or no_license_data as errors - user can still login
                             if (licenseReason === 'no_license_data' || licenseReason === 'no_license') {
                                 setLicenseStatus(licenseReason);
-                                setLicenseMessage('Verifique sus credenciales para acceder');
+                                setLicenseMessage('Iniciá sesión para continuar');
                                 setCurrentStep(0); // Stay on login but allow login
                             } else {
                                 setLicenseStatus(licenseReason);
                                 setLicenseDetails(licenseCheck.license);
                                 setUserData(licenseCheck.user);
-                                setLicenseMessage(licenseCheck.message || 'Licencia inválida');
+                                setLicenseMessage(licenseCheck.message || 'Tu licencia no está activa');
                                 setCurrentStep(0); // Stay on login
                             }
                         }
                     } catch (error) {
                         console.error('License check failed:', error);
                         setLicenseStatus('error');
-                        setLicenseMessage('Error al verificar licencia');
+                        setLicenseMessage('No se pudo verificar la licencia');
                         setCurrentStep(0);
                     }
 
@@ -462,7 +469,7 @@ function App() {
     };
 
     const handleStartNewCampaign = async (force = false) => {
-        const confirmReset = force || window.confirm("¿Estás seguro de iniciar una nueva campaña? El progreso actual se perderá.");
+        const confirmReset = force || window.confirm('¿Empezar una campaña nueva? Se pierde el progreso de la actual.');
         if (confirmReset) {
             try {
                 if (window.electronAPI) {
@@ -477,7 +484,7 @@ function App() {
                 setQrCodeData('');
             } catch (error) {
                 console.error('Failed to start new campaign:', error);
-                alert(`Se produjo un error al intentar limpiar la campaña anterior. Error: ${error.message}`);
+                alert('No se pudo cerrar la campaña anterior. Probá de nuevo.');
             }
         }
     };
@@ -491,7 +498,7 @@ function App() {
                 setCampaign(updatedCampaign);
             } catch (error) {
                 console.error("App.js: saveCampaignConfig failed:", error);
-                alert("No se pudo guardar la configuración. Inténtalo de nuevo.");
+                alert('No se pudo guardar la configuración. Probá de nuevo.');
                 return; // Do not advance to the next step if the save failed
             }
         }
@@ -586,9 +593,9 @@ function App() {
         if ((licenseStatus === 'expired' || licenseStatus === 'suspended' || licenseStatus === 'no_license' || licenseStatus === 'no_license_data' || licenseStatus === 'error') && currentStep > 0) {
             return (
                 <div style={{ textAlign: 'center', padding: '50px' }}>
-                    <h2>Licencia Inválida</h2>
+                    <h2>Licencia no activa</h2>
                     <p>{licenseMessage}</p>
-                    <button onClick={() => setCurrentStep(0)}>Ir al Login</button>
+                    <button onClick={() => setCurrentStep(0)}>Iniciar sesión</button>
                 </div>
             );
         }
@@ -701,14 +708,20 @@ function App() {
 
                 {/* Main Content Area */}
                 <div className="app-main-content">
+                    {isTestMode && (
+                        <div role="status" style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 16px', background: '#fff4ce', color: '#5c4400', borderBottom: '1px solid #f2d675', fontSize: '14px' }}>
+                            <Beaker20Regular />
+                            <span><b>Modo prueba:</b> número falso, no se envía nada por WhatsApp.</span>
+                        </div>
+                    )}
                     <header className="app-header">
                         <div className="app-header-left">
                             <h1 className="app-header-title">
                                 {currentStep === 0 && 'Inicio de Sesión'}
-                                {currentStep === 1 && 'Creación de Nueva Campaña'}
+                                {currentStep === 1 && 'Nueva campaña'}
                                 {currentStep === 2 && 'Configuración del Mensaje'}
                                 {currentStep === 3 && 'Conexión con WhatsApp'}
-                                {currentStep === 4 && `Campaña: ${campaign?.config?.campaignName || 'En Progreso'}`}
+                                {currentStep === 4 && `Campaña: ${campaign?.config?.campaignName || 'en curso'}`}
                             </h1>
                         </div>
 
@@ -758,14 +771,14 @@ function App() {
                                                     fontWeight: '500'
                                                 }}>
                                                     {' ' + (licenseDetails.status === 'active' ? 'Activa' :
-                                                          licenseDetails.status === 'suspended' ? 'Suspendida' : 'Expirada')}
+                                                          licenseDetails.status === 'suspended' ? 'Suspendida' : 'Vencida')}
                                                 </span>
                                             </p>
                                             <p style={{ margin: '4px 0', fontSize: '14px' }}>
                                                 <strong>Fecha de inicio:</strong> {formatDate(licenseDetails.start_date)}
                                             </p>
                                             <p style={{ margin: '4px 0', fontSize: '14px' }}>
-                                                <strong>Fecha de expiración:</strong> {formatDate(licenseDetails.end_date)}
+                                                <strong>Vence:</strong> {formatDate(licenseDetails.end_date)}
                                             </p>
                                             <p style={{ margin: '4px 0', fontSize: '14px' }}>
                                                 <strong>Días restantes:</strong>
@@ -779,7 +792,7 @@ function App() {
                                             </p>
                                             {licenseDetails.is_expired && (
                                                 <p style={{ margin: '8px 0', fontSize: '14px', color: '#d13438', fontWeight: '500', display: 'flex', alignItems: 'center', gap: '6px' }}>
-                                                    <Warning16Regular /> Esta licencia ha expirado
+                                                    <Warning16Regular /> Esta licencia está vencida
                                                 </p>
                                             )}
                                         </div>
@@ -789,7 +802,7 @@ function App() {
                                     <Button
                                         appearance="secondary"
                                         onClick={async () => {
-                                            if (window.confirm('¿Está seguro de que desea resetear los datos de licencia? Esto requerirá iniciar sesión nuevamente.')) {
+                                            if (window.confirm('¿Borrar los datos de licencia de este equipo? Vas a tener que iniciar sesión de nuevo.')) {
                                                 console.log('App.js: Starting license reset process');
                                                 try {
                                                     const resetStart = Date.now();
@@ -799,22 +812,22 @@ function App() {
 
                                                     if (result.success) {
                                                         console.log('App.js: License reset successful, initiating page reload');
-                                                        alert('Datos de licencia reseteados exitosamente. La aplicación se reiniciará.');
+                                                        alert('Datos de licencia borrados. La aplicación se va a reiniciar.');
                                                         const reloadStart = Date.now();
                                                         window.location.reload();
                                                         console.log(`App.js: Page reload initiated at ${reloadStart}`);
                                                     } else {
                                                         console.log('App.js: License reset failed:', result.error);
-                                                        alert('Error al resetear datos de licencia: ' + result.error);
+                                                        alert('No se pudieron borrar los datos de licencia. Probá de nuevo.');
                                                     }
                                                 } catch (error) {
                                                     console.log('App.js: License reset error:', error);
-                                                    alert('Error al resetear datos de licencia: ' + error.message);
+                                                    alert('No se pudieron borrar los datos de licencia. Probá de nuevo.');
                                                 }
                                             }
                                         }}
                                     >
-                                        Resetear Licencia
+                                        Borrar datos de licencia
                                     </Button>
                                     <DialogTrigger disableButtonEnhancement>
                                         <Button appearance="primary">Cerrar</Button>
@@ -834,7 +847,7 @@ function App() {
                             </Suspense>
                         ) : (
                             <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%' }}>
-                                <Spinner size="large" label="Inicializando..." />
+                                <Spinner size="large" label="Cargando..." />
                             </div>
                         )}
                     </div>

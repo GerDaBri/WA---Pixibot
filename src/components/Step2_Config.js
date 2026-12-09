@@ -17,7 +17,9 @@ import {
   Chat20Regular,
   Attach20Regular,
   Image20Regular,
-  Delete20Regular
+  Delete20Regular,
+  ArrowLeft20Regular,
+  ArrowRight20Regular
 } from '@fluentui/react-icons';
 
 const useStyles = makeStyles({
@@ -309,7 +311,7 @@ function Step2_Config({ onNext, onBack, electronAPI, initialConfig }) {
               id="message-textarea"
               value={message}
               onChange={(e) => setMessage(e.target.value)}
-              placeholder="Escribe tu mensaje aquí... Usa las variables del Excel para personalizar."
+              placeholder="Escribí tu mensaje acá. Podés usar las columnas del Excel para personalizarlo."
               className={styles.textarea}
               ref={messageTextareaRef}
             />
@@ -318,7 +320,7 @@ function Step2_Config({ onNext, onBack, electronAPI, initialConfig }) {
 
         {excelHeaders.length > 0 && (
           <div className="form-group">
-            <Label style={{ fontWeight: 600 }}>Variables Disponibles (haz clic para insertar)</Label>
+            <Label style={{ fontWeight: 600 }}>Columnas del Excel (hacé clic para insertar)</Label>
             <div className={styles.variablesGrid}>
               {excelHeaders.map((header) => (
                 <div
@@ -459,14 +461,14 @@ function Step2_Config({ onNext, onBack, electronAPI, initialConfig }) {
                 </div>
 
                 <div className={styles.inputGroup}>
-                  <Label className={styles.inputLabel}>Timeout (ms)</Label>
+                  <Label className={styles.inputLabel}>Tiempo de espera (milisegundos)</Label>
                   <Input
                     type="number"
                     value={timeout}
                     onChange={(e) => setTimeoutValue(Number(e.target.value))}
                     min={60000}
                   />
-                  <div className={styles.inputDescription}>Tiempo de espera por mensaje</div>
+                  <div className={styles.inputDescription}>Cuánto se espera a WhatsApp por cada mensaje</div>
                 </div>
               </div>
 
@@ -480,20 +482,20 @@ function Step2_Config({ onNext, onBack, electronAPI, initialConfig }) {
                     placeholder="Ej: 5049999999, 5049999999"
                     style={{ width: '100%' }}
                   />
-                  <div className={styles.inputDescription}>Separados por coma, sin espacios adicionales</div>
+                  <div className={styles.inputDescription}>Separados por coma. Reciben un aviso al empezar y al terminar.</div>
                 </div>
               </div>
 
               <div style={{ marginTop: 'var(--spacing-lg)', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 'var(--spacing-lg)' }}>
                 <div className={styles.inputGroup}>
-                  <Label className={styles.inputLabel}>Iniciar desde índice</Label>
+                  <Label className={styles.inputLabel}>Empezar desde el contacto</Label>
                   <Input
                     type="number"
                     value={currentIndex}
                     onChange={(e) => setCurrentIndex(Number(e.target.value))}
                     min={0}
                   />
-                  <div className={styles.inputDescription}>Contacto inicial (0 = primero)</div>
+                  <div className={styles.inputDescription}>0 = el primero</div>
                 </div>
 
                 <div className={styles.inputGroup}>
@@ -504,7 +506,7 @@ function Step2_Config({ onNext, onBack, electronAPI, initialConfig }) {
                     onChange={(e) => setCountryCode(e.target.value)}
                     placeholder="Ej: 504"
                   />
-                  <div className={styles.inputDescription}>Código de área del país</div>
+                  <div className={styles.inputDescription}>Se agrega a los números que no lo traen</div>
                 </div>
               </div>
             </AccordionPanel>
@@ -514,11 +516,11 @@ function Step2_Config({ onNext, onBack, electronAPI, initialConfig }) {
 
       {/* Actions */}
       <div className="step-actions step-actions-spread">
-        <Button appearance="secondary" onClick={handleBackClick} size="large">
-          ← Atrás
+        <Button appearance="secondary" onClick={handleBackClick} size="large" icon={<ArrowLeft20Regular />}>
+          Atrás
         </Button>
-        <Button appearance="primary" onClick={handleNextClick} disabled={isNextDisabled} size="large">
-          Siguiente →
+        <Button appearance="primary" onClick={handleNextClick} disabled={isNextDisabled} size="large" icon={<ArrowRight20Regular />} iconPosition="after">
+          Siguiente
         </Button>
       </div>
     </div>

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Button, ProgressBar, Text } from '@fluentui/react-components';
-import { CheckmarkCircle20Filled, DismissCircle20Filled, Search20Regular, ArrowClockwise20Regular, ArrowDownload20Regular } from '@fluentui/react-icons';
+import { CheckmarkCircle20Filled, DismissCircle20Filled, Search20Regular, ArrowClockwise20Regular, ArrowDownload20Regular, Dismiss16Regular } from '@fluentui/react-icons';
 import '../styles/update-notification.css';
 
 const UpdateNotification = ({
@@ -67,11 +67,8 @@ const UpdateNotification = ({
               <ArrowClockwise20Regular />
             </div>
             <div className="update-text">
-              <Text weight="semibold">Nueva actualización disponible</Text>
-              {updateInfo?.version && (
-                <Text size={200}>Versión: {updateInfo.version}</Text>
-              )}
-              <Text size={200}>Descargando automáticamente...</Text>
+              <Text weight="semibold">Hay una versión nueva{updateInfo?.version ? ` (${updateInfo.version})` : ''}</Text>
+              <Text size={200}>Se está descargando...</Text>
             </div>
           </div>
         );
@@ -133,8 +130,8 @@ const UpdateNotification = ({
               <DismissCircle20Filled style={{ fontSize: '24px', color: 'var(--color-error)' }} />
             </div>
             <div className="update-text">
-              <Text weight="semibold">Error al actualizar</Text>
-              <Text size={200}>{error || 'No se pudo descargar'}</Text>
+              <Text weight="semibold">No se pudo actualizar</Text>
+              <Text size={200}>Revisá tu conexión a internet y reintentá.</Text>
             </div>
             <div className="update-actions">
               <Button size="small" appearance="primary" onClick={onRetry}>
@@ -168,7 +165,7 @@ const UpdateNotification = ({
         onClick={onClose}
         aria-label="Cerrar notificación"
       >
-        ×
+        <Dismiss16Regular />
       </button>
     </div>
   );

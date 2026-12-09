@@ -49,7 +49,7 @@ function formatCount(value) {
 
 function untrackedDetail(count) {
     const who = count === 1 ? '1 contacto se procesó' : `${formatCount(count)} contactos se procesaron`;
-    return `${who} con una versión anterior de la app y no ${count === 1 ? 'tiene' : 'tienen'} detalle de envío: no se cuentan como enviados ni como fallidos.`;
+    return `${who} con una versión anterior y no ${count === 1 ? 'tiene' : 'tienen'} detalle: no cuentan como enviados ni como fallidos.`;
 }
 
 function successRateText(rate) {
@@ -566,15 +566,15 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
         try {
             const result = await window.electronAPI.updateCampaignConfig(configToSave);
             if (result && result.success) {
-                alert("Configuración avanzada guardada y aplicada con éxito!");
+                alert('Configuración guardada.');
             } else {
-                alert(`Error al guardar: ${result ? result.error : 'Error desconocido'}`);
+                alert('No se pudo guardar la configuración. La campaña tiene que estar en pausa.');
                 // Revert local edits so the form doesn't show unsaved values as if they were saved
                 setAdvancedConfig(prev => ({ ...prev, ...campaign.config }));
             }
         } catch (error) {
             console.error("Error calling updateCampaignConfig:", error);
-            alert("Se produjo un error inesperado al guardar la configuración.");
+            alert('No se pudo guardar la configuración. Probá de nuevo.');
             setAdvancedConfig(prev => ({ ...prev, ...campaign.config }));
         } finally {
             setIsSaving(false);
@@ -645,22 +645,21 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                 <div className={styles.restrictionCard} role="alert">
                     <h3 className={styles.restrictionTitle}>
                         <Prohibited24Filled />
-                        WhatsApp está rechazando tus mensajes
+                        {rejections > 1
+                            ? `No se pudieron entregar ${formatCount(rejections)} mensajes seguidos`
+                            : 'No se pudieron entregar los últimos mensajes'}
                     </h3>
                     <p className={styles.restrictionText}>
-                        {restrictionSince ? `Desde el ${restrictionSince}, WhatsApp ` : 'WhatsApp '}
-                        {rejections > 0 ? (
-                            <>rechazó <b>{rejections === 1 ? '1 mensaje' : `${formatCount(rejections)} mensajes seguidos`}</b>.</>
-                        ) : 'rechaza tus mensajes.'}
-                        {' '}Suele pasar cuando WhatsApp restringe un número por envíos masivos. Pausamos la campaña para no gastar contactos.
+                        {restrictionSince ? `Desde el ${restrictionSince}. ` : ''}
+                        Pausamos la campaña. Puede que WhatsApp haya restringido o bloqueado tu número, o que esos contactos no tengan WhatsApp.
                     </p>
                     <ol className={styles.restrictionSteps}>
-                        <li>Esperá entre 24 y 48 horas antes de reanudar.</li>
-                        <li>Desde tu teléfono, mandá un mensaje normal a un contacto conocido. Si no sale, el número sigue restringido.</li>
-                        <li>Al reanudar, subí el retraso entre mensajes en «Configuración Avanzada».</li>
+                        <li>Mandá un mensaje normal desde tu teléfono a un contacto conocido.</li>
+                        <li>Si no sale, esperá entre 24 y 48 horas: seguir enviando arriesga más la cuenta.</li>
+                        <li>Si sale bien, podés reanudar. Conviene subir el retraso en «Configuración Avanzada».</li>
                     </ol>
                     <p className={styles.restrictionFootnote}>
-                        Si reanudás y WhatsApp vuelve a rechazar el primer mensaje, la campaña se pausa de nuevo enseguida.
+                        Si al reanudar el primer mensaje tampoco se entrega, la campaña se pausa de nuevo.
                     </p>
                 </div>
             )}
@@ -670,33 +669,31 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                 <div className={styles.qrReconnectCard}>
                     <div className={styles.qrReconnectHeader}>
                         <DismissCircle20Filled style={{ fontSize: '32px' }} />
-                        <span>Reconexión de WhatsApp Requerida</span>
+                        <span>Hay que volver a conectar WhatsApp</span>
                     </div>
                     <Text size={400} style={{ color: '#856404', textAlign: 'center', maxWidth: '600px' }}>
-                        Tu sesión de WhatsApp se ha desconectado durante la campaña. Por favor, escanea el código QR para reconectar y continuar.
+                        Se perdió la conexión con WhatsApp durante la campaña.
                     </Text>
                     {sessionStatus === 'qr_received' && qrCodeData && (
                         <div className={styles.qrCodeContainer}>
                             <Text weight="semibold" size={400} style={{ color: '#856404' }}>
-                                Escanea el código QR con tu teléfono:
+                                Escaneá el código QR con tu teléfono
                             </Text>
-                            <img src={qrCodeData} alt="QR Code" className={styles.qrCodeImage} />
+                            <img src={qrCodeData} alt="Código QR" className={styles.qrCodeImage} />
                             <ol className={styles.qrInstructions}>
-                                <li className={styles.qrInstructionItem}>Abre WhatsApp en tu teléfono</li>
-                                <li className={styles.qrInstructionItem}>Ve a Configuración {'>'} Dispositivos vinculados</li>
-                                <li className={styles.qrInstructionItem}>Toca "Vincular un dispositivo"</li>
-                                <li className={styles.qrInstructionItem}>Apunta tu teléfono a esta pantalla para escanear el código</li>
+                                <li className={styles.qrInstructionItem}>En WhatsApp, entrá a Configuración, Dispositivos vinculados.</li>
+                                <li className={styles.qrInstructionItem}>Tocá «Vincular un dispositivo» y apuntá a este código.</li>
                             </ol>
                         </div>
                     )}
                     {sessionStatus === 'initializing' && (
                         <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--spacing-sm)' }}>
                             <Spinner size="small" />
-                            <Text size={400} style={{ color: '#856404' }}>Inicializando conexión con WhatsApp...</Text>
+                            <Text size={400} style={{ color: '#856404' }}>Conectando con WhatsApp...</Text>
                         </div>
                     )}
                     <Text size={300} style={{ color: '#856404', fontStyle: 'italic', textAlign: 'center' }}>
-                        La campaña se reanudará automáticamente una vez que reconectes.
+                        Cuando se conecte, tocá «Reanudar» para seguir.
                     </Text>
                 </div>
             )}
@@ -708,16 +705,16 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                         <CheckmarkCircle48Filled style={{ color: '#155724', fontSize: '64px' }} />
                     </div>
                     <div className={styles.finishedTitle}>
-                        ¡{campaign.config.campaignName || 'CAMPAÑA'} FINALIZADA CON ÉXITO!
+                        {campaign.config.campaignName ? `${campaign.config.campaignName}: campaña terminada` : 'Campaña terminada'}
                     </div>
-                    <Text size={400}>Todos los mensajes han sido enviados exitosamente</Text>
+                    <Text size={400}>Se enviaron todos los mensajes.</Text>
                     <div className={styles.statsTable}>
                         <div className={styles.statRow}>
-                            <Text weight="semibold">Mensajes Enviados:</Text>
+                            <Text weight="semibold">Enviados:</Text>
                             <Text>{formatCount(sentCount)} / {formatCount(total)}</Text>
                         </div>
                         <div className={styles.statRow}>
-                            <Text weight="semibold">Tasa de Éxito:</Text>
+                            <Text weight="semibold">Tasa de éxito:</Text>
                             <Text style={{ color: '#155724', fontWeight: '600' }}>{rateText}</Text>
                         </div>
                     </div>
@@ -730,12 +727,12 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                         <Warning48Filled style={{ color: '#856404', fontSize: '64px' }} />
                     </div>
                     <div className={mergeClasses(styles.finishedTitle, styles.finishedTitleMixed)}>
-                        {campaign.config.campaignName || 'CAMPAÑA'} FINALIZADA
+                        {campaign.config.campaignName ? `${campaign.config.campaignName}: campaña terminada` : 'Campaña terminada'}
                     </div>
                     <Text size={400}>
                         {failedCount > 0
-                            ? 'La campaña terminó, pero algunos mensajes no se pudieron enviar.'
-                            : 'La campaña terminó. Parte de los contactos no tiene detalle de envío.'}
+                            ? 'Algunos mensajes no se pudieron enviar.'
+                            : 'Parte de los contactos no tiene detalle de envío.'}
                     </Text>
                     <div className={mergeClasses(styles.statsTable, styles.statsTableStacked)}>
                         <div className={styles.statRow}>
@@ -827,7 +824,7 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                         </Text>
                         {showRestrictionNotice ? (
                             <div className={mergeClasses(styles.countdownBadge, styles.restrictionBadge)}>
-                                <Prohibited24Filled style={{ fontSize: '16px' }} /> Pausada por bloqueo de WhatsApp
+                                <Prohibited24Filled style={{ fontSize: '16px' }} /> Pausada: mensajes sin entregar
                             </div>
                         ) : getCountdownMessage() && (
                             <div className={mergeClasses(styles.countdownBadge, countdownState.type === 'pausing' ? styles.countdownPausing : styles.countdownSending)}>
@@ -968,7 +965,7 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                                     />
                                 </div>
                                 <div className={styles.formGroup}>
-                                    <Label htmlFor="timeout-input">Tiempo de espera (ms):</Label>
+                                    <Label htmlFor="timeout-input">Tiempo de espera (milisegundos):</Label>
                                     <Input
                                         name="timeout"
                                         id="timeout-input"
@@ -980,7 +977,7 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                                     />
                                 </div>
                                 <div className={styles.formGroup}>
-                                    <Label htmlFor="currentIndex-input">Iniciar desde índice:</Label>
+                                    <Label htmlFor="currentIndex-input">Empezar desde el contacto (0 = el primero):</Label>
                                     <Input
                                         name="currentIndex"
                                         id="currentIndex-input"
@@ -1028,7 +1025,7 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                                 </Button>
                             ) : (
                                 <Text className={styles.disabledMessage}>
-                                    Debes pausar la campaña para poder guardar la configuración avanzada.
+                                    Pausá la campaña para cambiar la configuración.
                                 </Text>
                             )}
                         </AccordionPanel>
@@ -1068,13 +1065,13 @@ const Step4_Progress = ({ campaign, onPause, onResume, logs, onStartNew, session
                         <DialogTitle>¿Reanudar la campaña?</DialogTitle>
                         <DialogContent>
                             <p className={styles.dialogText}>
-                                WhatsApp rechazó tus últimos mensajes. Si el número sigue restringido, reanudar no los va a entregar y puede alargar la restricción.
+                                Los últimos mensajes no se entregaron. Si tu número está restringido, seguir enviando arriesga más la cuenta.
                             </p>
                             <p className={styles.dialogText}>
-                                <b>Antes de seguir:</b> mandá un mensaje normal desde tu teléfono a un contacto conocido. Si salió bien, podés reanudar.
+                                <b>Antes:</b> mandá un mensaje normal desde tu teléfono. Si sale bien, podés reanudar.
                             </p>
                             <p className={styles.dialogNote}>
-                                Si el primer mensaje vuelve a ser rechazado, la campaña se pausa de nuevo.
+                                Si el primer mensaje tampoco se entrega, la campaña se pausa de nuevo.
                             </p>
                         </DialogContent>
                         <DialogActions>

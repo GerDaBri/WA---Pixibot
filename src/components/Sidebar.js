@@ -204,7 +204,7 @@ const Sidebar = ({ currentStep, sessionStatus, licenseDetails, userData }) => {
     const styles = useStyles();
 
     const steps = [
-        { number: 0, label: 'Login', Icon: LockClosed20Regular },
+        { number: 0, label: 'Inicio de sesión', Icon: LockClosed20Regular },
         { number: 1, label: 'Archivo', Icon: Folder20Regular },
         { number: 2, label: 'Configuración', Icon: Settings20Regular },
         { number: 3, label: 'WhatsApp', Icon: PhoneDesktop20Regular },
@@ -229,13 +229,13 @@ const Sidebar = ({ currentStep, sessionStatus, licenseDetails, userData }) => {
                 return { Icon: CheckmarkCircle20Filled, text: 'Conectado', color: 'var(--color-success)' };
             case 'qr_received':
             case 'not_ready':
-                return { Icon: Phone20Regular, text: 'QR Pendiente', color: 'var(--color-info)' };
+                return { Icon: Phone20Regular, text: 'Falta escanear el QR', color: 'var(--color-info)' };
             case 'initializing':
-                return { Icon: HourglassHalf20Regular, text: 'Inicializando...', color: 'var(--color-info)' };
+                return { Icon: HourglassHalf20Regular, text: 'Conectando...', color: 'var(--color-info)' };
             case 'disconnected':
                 return { Icon: DismissCircle20Filled, text: 'Desconectado', color: 'var(--color-error)' };
             case 'auth_failure':
-                return { Icon: LockClosedKey20Regular, text: 'Error Auth', color: 'var(--color-error)' };
+                return { Icon: LockClosedKey20Regular, text: 'No se pudo vincular', color: 'var(--color-error)' };
             default:
                 return { Icon: Question20Regular, text: 'Desconocido', color: 'var(--text-color-muted)' };
         }

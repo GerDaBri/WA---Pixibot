@@ -298,6 +298,13 @@ npm start
 3. **Hot Reload**: Webpack provides hot module replacement
 4. **DevTools**: Electron DevTools available (not auto-opened in production)
 
+### Test number (no real WhatsApp)
+
+- `bot/adapters/test-adapter.js` is a fake WhatsApp: self-scanning QR, saved session, scripted events (restriction, rate limit, session closed, connection drop, unconfirmed send, logout from phone) and a JSONL ledger of what each contact "received" (`prueba-envios.jsonl`), used to detect duplicates.
+- `npm run start:prueba` (dev) or the installed app with `--modo-prueba` (optional `--escenario=normal|completo|<file.json>`): uses `<userData>-prueba` (copies the license file once), waits are divided by 60, no `/report` nor diagnostic goes to the server, and a "Modo prueba" banner is shown. Burst timing only applies when the active adapter is the test one.
+- `npm run probar:flujos`: runs the real engine with the test number end to end (full campaign with failures, pause/resume/stop, abrupt app kills) and checks no duplicates and the counters invariant.
+- The send loop has a single owner per campaign: pause parks it, resume wakes it, only a missing loop is restarted. `pendingSend` is saved right before each attempt; on reopening, an in-flight contact is not resent ("Sin confirmación: revisalo en el teléfono"). A text send that times out is not retried.
+
 ### Building for Production
 
 ```bash
@@ -354,7 +361,7 @@ npm run post-migrate:pixibot
 
 ### Error Handling
 - Log errors with winston logger
-- Send errors to renderer via `log-message` event
+- The «Registro de Actividad» panel (`log-message` event) only gets campaign lines written for the client, through `logToPanel` in main.js (the bot's `logCallback`). Technical lines go to app.log only (`logApp`, `logger`)
 - User-friendly error messages in UI
 - Never expose internal errors to users
 
@@ -366,7 +373,7 @@ npm run post-migrate:pixibot
 
 ### Logging
 - **Main Process**: Winston logger to `userData/logs/app.log`
-- **Renderer**: Send logs to main via `log-message` IPC
+- **Renderer**: Send logs to main via `log-message` IPC (they go to app.log, never back to the panel)
 - **Bot Logic**: Separate logger instance
 - Log levels: error, warn, info, debug
 
@@ -441,7 +448,7 @@ npm run post-migrate:pixibot
 - Use browser DevTools for renderer process
 
 ### Testing License Flow
-1. Reset license data: Click license status → "Resetear Licencia"
+1. Reset license data: Click "Ver Licencia" → "Borrar datos de licencia"
 2. Restart app (triggers reload)
 3. Login screen should appear
 4. Test with development server credentials
@@ -516,7 +523,7 @@ app.getPath('userData') // Base user data directory
 - Check server URL in `electron/config.js`
 - Verify server is responding (check network logs)
 - Look for HTML error pages (500/404) in logs
-- Try "Resetear Licencia" to clear cache
+- Try "Borrar datos de licencia" (in "Ver Licencia") to clear cache
 - Check license expiration date
 
 ### Campaign Won't Resume After Restart

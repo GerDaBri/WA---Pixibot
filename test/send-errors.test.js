@@ -89,9 +89,9 @@ test('cada clase tiene su motivo en español y ninguno queda vacío', () => {
     assert.deepEqual(Object.keys(ERROR_REASONS).sort(), [...ERROR_CLASS_LIST].sort());
     assert.equal(reasonFor(RESTRICTION), 'WhatsApp rechazó el mensaje');
     assert.equal(reasonFor(RATE_LIMIT), 'WhatsApp limitó los envíos');
-    assert.equal(reasonFor(SESSION_CLOSED), 'Sesión de WhatsApp cerrada');
-    assert.equal(reasonFor(TIMEOUT), 'Tiempo de espera agotado');
-    assert.equal(reasonFor(MEDIA), 'Error al subir el archivo');
+    assert.equal(reasonFor(SESSION_CLOSED), 'Se perdió la conexión con WhatsApp');
+    assert.equal(reasonFor(TIMEOUT), 'Sin confirmación de WhatsApp');
+    assert.equal(reasonFor(MEDIA), 'No se confirmó el envío del archivo adjunto');
     assert.equal(reasonFor(OTHER), 'Otro error');
     assert.equal(reasonFor('desconocida'), 'Otro error');
 });

@@ -21,9 +21,9 @@ const ERROR_CLASS_LIST = Object.freeze(Object.values(ERROR_CLASSES));
 const ERROR_REASONS = Object.freeze({
     [ERROR_CLASSES.RESTRICTION]: 'WhatsApp rechazó el mensaje',
     [ERROR_CLASSES.RATE_LIMIT]: 'WhatsApp limitó los envíos',
-    [ERROR_CLASSES.SESSION_CLOSED]: 'Sesión de WhatsApp cerrada',
-    [ERROR_CLASSES.TIMEOUT]: 'Tiempo de espera agotado',
-    [ERROR_CLASSES.MEDIA]: 'Error al subir el archivo',
+    [ERROR_CLASSES.SESSION_CLOSED]: 'Se perdió la conexión con WhatsApp',
+    [ERROR_CLASSES.TIMEOUT]: 'Sin confirmación de WhatsApp',
+    [ERROR_CLASSES.MEDIA]: 'No se confirmó el envío del archivo adjunto',
     [ERROR_CLASSES.OTHER]: 'Otro error'
 });
 
@@ -31,6 +31,9 @@ const SKIP_REASONS = Object.freeze({
     NOT_ON_WHATSAPP: 'El número no tiene WhatsApp',
     INVALID_NUMBER: 'Número inválido o vacío'
 });
+
+/** El envío quedó en curso cuando la app se cerró: no se reenvía para no duplicarlo. */
+const UNCONFIRMED_SEND_REASON = 'Sin confirmación: revisalo en el teléfono';
 
 const LAST_EVENT_TYPES = Object.freeze([
     'paused_restriction',
@@ -254,8 +257,14 @@ function createCampaignCounters() {
         failedContacts: [],
         stats: createEmptyStats(),
         lastEvent: null,
+        pendingSend: null,
         ...createRestrictionState()
     };
+}
+
+function normalizePendingSend(pending) {
+    if (!pending || typeof pending !== 'object' || !Number.isInteger(pending.index) || pending.index < 0) return null;
+    return { index: pending.index, numero: String(pending.numero ?? '') };
 }
 
 function normalizeStats(stats) {
@@ -310,6 +319,7 @@ function restoreCampaignCounters(persisted) {
         failedContacts: normalizeFailedContacts(source.failedContacts),
         stats: normalizeStats(source.stats),
         lastEvent: normalizeLastEvent(source.lastEvent),
+        pendingSend: normalizePendingSend(source.pendingSend),
         ...normalizeRestrictionState(source)
     };
 }
@@ -329,6 +339,7 @@ module.exports = {
     ERROR_CLASS_LIST,
     ERROR_REASONS,
     SKIP_REASONS,
+    UNCONFIRMED_SEND_REASON,
     LAST_EVENT_TYPES,
     RESTRICTION_STREAK_TO_PAUSE,
     MAX_FAILED_CONTACTS,

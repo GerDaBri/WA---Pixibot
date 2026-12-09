@@ -131,7 +131,7 @@ const DiagnosticDialog = ({ triggerStyle }) => {
                             <DialogTitle>Enviar diagnóstico</DialogTitle>
                             <DialogContent>
                                 <p className={styles.text}>
-                                    Mandamos al soporte el registro de las últimas horas de la app para revisar qué está fallando.
+                                    Mandamos a soporte el registro reciente de la app para revisar qué falla.
                                 </p>
                                 <ul className={styles.list}>
                                     <li>Los números de tus contactos van tapados (por ejemplo 504*****86).</li>

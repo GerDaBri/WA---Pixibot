@@ -36,19 +36,19 @@ function preventSystemSleep(reason = 'WhatsApp campaign running') {
         // 'prevent-app-suspension' prevents system from sleeping
         powerSaveBlockerId = powerSaveBlocker.start('prevent-app-suspension');
         isCampaignRunning = true;
-        logToRenderer('info', `✅ System sleep prevented: ${reason}`);
-        logToRenderer('info', `🔋 Power save blocker ID: ${powerSaveBlockerId}`);
+        logApp('info', `✅ System sleep prevented: ${reason}`);
+        logApp('info', `🔋 Power save blocker ID: ${powerSaveBlockerId}`);
         console.log(`Power save blocker started: ${powerSaveBlockerId}`);
     } else {
-        logToRenderer('info', `⚠️ Power save blocker already active (ID: ${powerSaveBlockerId})`);
+        logApp('info', `⚠️ Power save blocker already active (ID: ${powerSaveBlockerId})`);
     }
 }
 
 function allowSystemSleep(reason = 'Campaign ended') {
     if (powerSaveBlockerId !== null) {
         powerSaveBlocker.stop(powerSaveBlockerId);
-        logToRenderer('info', `✅ System sleep allowed again: ${reason}`);
-        logToRenderer('info', `🔋 Power save blocker stopped (ID: ${powerSaveBlockerId})`);
+        logApp('info', `✅ System sleep allowed again: ${reason}`);
+        logApp('info', `🔋 Power save blocker stopped (ID: ${powerSaveBlockerId})`);
         console.log(`Power save blocker stopped: ${powerSaveBlockerId}`);
         powerSaveBlockerId = null;
         isCampaignRunning = false;
@@ -59,7 +59,7 @@ function allowSystemSleep(reason = 'Campaign ended') {
 function isPowerSaveBlockerActive() {
     if (powerSaveBlockerId !== null) {
         const isStarted = powerSaveBlocker.isStarted(powerSaveBlockerId);
-        logToRenderer('info', `🔋 Power save blocker status - ID: ${powerSaveBlockerId}, Active: ${isStarted}`);
+        logApp('info', `🔋 Power save blocker status - ID: ${powerSaveBlockerId}, Active: ${isStarted}`);
         return isStarted;
     }
     return false;
@@ -128,6 +128,30 @@ function calculateDaysRemaining(endDate, currentDate = new Date()) {
     return Math.max(0, Math.floor(timeDiff / (24 * 60 * 60 * 1000)));
 }
 
+// --- Número de prueba ---
+// Con «--modo-prueba» (o PIXIBOT_MODO_PRUEBA=1 en desarrollo) la app usa un WhatsApp falso
+// y su propia carpeta de datos, así nunca toca la sesión ni la campaña reales. Va antes
+// del bloqueo de instancia única, que depende de la carpeta de datos.
+const TEST_MODE = process.argv.includes('--modo-prueba') ||
+    (!app.isPackaged && process.env.PIXIBOT_MODO_PRUEBA === '1');
+if (TEST_MODE) {
+    const realUserData = app.getPath('userData');
+    app.setPath('userData', `${realUserData}-prueba`);
+    // Reusa la licencia de este equipo: iniciar sesión de nuevo ocuparía otro dispositivo de la licencia.
+    const fsSync = require('fs');
+    const testLicense = path.join(app.getPath('userData'), 'license-data.json');
+    const realLicense = path.join(realUserData, 'license-data.json');
+    if (!fsSync.existsSync(testLicense) && fsSync.existsSync(realLicense)) {
+        fsSync.mkdirSync(app.getPath('userData'), { recursive: true });
+        fsSync.copyFileSync(realLicense, testLicense);
+    }
+    const scenarioArg = process.argv.find(arg => arg.startsWith('--escenario='));
+    whatsappLogic.enableTestMode({
+        scenario: scenarioArg ? scenarioArg.slice('--escenario='.length) : 'completo',
+        timeScale: 1 / 60
+    });
+}
+
 // --- Single Instance Lock ---
 const gotTheLock = app.requestSingleInstanceLock();
 
@@ -143,7 +167,9 @@ if (!gotTheLock) {
     });
 
     // --- Centralized Logging ---
-    function logToRenderer(...args) {
+    // Lo técnico va solo a app.log; el panel «Registro de Actividad» recibe únicamente
+    // las líneas de la campaña escritas para el cliente (logToPanel).
+    function logApp(...args) {
         const validLevels = ['error', 'warn', 'info', 'http', 'verbose', 'debug', 'silly'];
         let level = 'info';
         let messageArgs = args;
@@ -154,11 +180,16 @@ if (!gotTheLock) {
         }
 
         const message = messageArgs.map(arg => typeof arg === 'object' ? JSON.stringify(arg, null, 2) : arg).join(' ');
-        if (mainWindow && mainWindow.webContents) {
-            mainWindow.webContents.send('log-message', message);
-        }
         console.log(...messageArgs);
         logger.log(level, message);
+    }
+
+    function logToPanel(message) {
+        const text = String(message);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+            mainWindow.webContents.send('log-message', text);
+        }
+        logger.info(`panel: ${text}`);
     }
 
     // --- Electron Store Setup ---
@@ -233,7 +264,8 @@ if (!gotTheLock) {
 
     function handleCampaignProgress(progress) {
         if (progress && progress.id) campaignPersistence.onProgress(progress);
-        reportSender.onCampaignUpdate(progress);
+        // Las campañas del número de prueba no van a las estadísticas del servidor.
+        if (!TEST_MODE) reportSender.onCampaignUpdate(progress);
         if (mainWindow) {
             mainWindow.webContents.send('campaign-update', withoutFailedList(progress));
         }
@@ -317,9 +349,10 @@ if (!gotTheLock) {
 
             const { response } = await dialog.showMessageBox(mainWindow, {
                 type: 'question',
-                buttons: ['Yes', 'No'],
-                title: 'Confirmar salida',
-                message: '¿Esta seguro que desea salir?',
+                buttons: ['Salir', 'Cancelar'],
+                cancelId: 1,
+                title: 'Salir',
+                message: '¿Querés cerrar la aplicación?',
             });
 
             if (response === 0) {
@@ -330,7 +363,7 @@ if (!gotTheLock) {
 
                 const campaign = whatsappLogic.getCampaignStatus();
                 if (campaignPersistence.saveFull(campaign)) {
-                    logToRenderer('info', 'main.js: Persisted campaign state on exit.', summarizeCampaignForLog(campaign));
+                    logApp('info', 'main.js: Persisted campaign state on exit.', summarizeCampaignForLog(campaign));
                 }
                 //await whatsappLogic.destroyClientInstance();
                 app.isQuitting = true;
@@ -357,7 +390,7 @@ if (!gotTheLock) {
 
             // Check if we need to migrate from old repository
             if (currentVersion <= migrationVersion) {
-                logToRenderer('info', '🔄 Migration: Updating repository configuration for Pixibot');
+                logApp('info', '🔄 Migration: Updating repository configuration for Pixibot');
 
                 // Set feed URL to new repository for migration
                 autoUpdater.setFeedURL({
@@ -367,30 +400,30 @@ if (!gotTheLock) {
                     releaseType: 'release'
                 });
 
-                logToRenderer('info', '✅ Migration: Now using Pixibot-Releases repository');
+                logApp('info', '✅ Migration: Now using Pixibot-Releases repository');
             } else {
                 // Use standard configuration for new installations
-                logToRenderer('info', '✅ Using standard Pixibot-Releases repository');
+                logApp('info', '✅ Using standard Pixibot-Releases repository');
             }
         }
         
         autoUpdater.on('checking-for-update', () => {
-            logToRenderer('info', '🔍 Checking for updates...');
+            logApp('info', '🔍 Checking for updates...');
         });
 
         autoUpdater.on('update-available', (info) => {
-            logToRenderer('info', '✅ Update available:', info.version);
+            logApp('info', '✅ Update available:', info.version);
             if (mainWindow) {
                 mainWindow.webContents.send('update-available', info);
             }
         });
 
         autoUpdater.on('update-not-available', (info) => {
-            logToRenderer('info', 'ℹ️ Update not available. Current version:', info.version);
+            logApp('info', 'ℹ️ Update not available. Current version:', info.version);
         });
 
         autoUpdater.on('error', (err) => {
-            logToRenderer('error', '❌ Error in auto-updater:', err.message);
+            logApp('error', '❌ Error in auto-updater:', err.message);
             if (mainWindow) {
                 mainWindow.webContents.send('update-error', err.message);
             }
@@ -401,7 +434,7 @@ if (!gotTheLock) {
             const speed = Math.round(progressObj.bytesPerSecond / 1024);
             let log_message = `📥 Downloading update: ${percent}% (${speed} KB/s)`;
             log_message += ` - ${Math.round(progressObj.transferred / 1024 / 1024)}MB / ${Math.round(progressObj.total / 1024 / 1024)}MB`;
-            logToRenderer('info', log_message);
+            logApp('info', log_message);
             
             if (mainWindow) {
                 mainWindow.webContents.send('download-progress', {
@@ -414,7 +447,7 @@ if (!gotTheLock) {
         });
 
         autoUpdater.on('update-downloaded', (info) => {
-            logToRenderer('info', '✅ Update downloaded successfully:', info.version);
+            logApp('info', '✅ Update downloaded successfully:', info.version);
             if (mainWindow) {
                 mainWindow.webContents.send('update-downloaded', info);
             }
@@ -423,10 +456,10 @@ if (!gotTheLock) {
 
         // Check for updates only in production
         if (app.isPackaged) {
-            logToRenderer('info', '🚀 Checking for updates in production mode...');
+            logApp('info', '🚀 Checking for updates in production mode...');
             autoUpdater.checkForUpdatesAndNotify();
         } else {
-            logToRenderer('info', '🔧 Development mode - skipping update check');
+            logApp('info', '🔧 Development mode - skipping update check');
         }
 
         // Always initialize the client on startup, regardless of campaign state.
@@ -434,24 +467,24 @@ if (!gotTheLock) {
         whatsappLogic.initializeClient(
             SESSION_PATH,
             (qr) => {
-                logToRenderer('info', 'main.js: QR code data received from whatsapp-logic (app.whenReady).');
+                logApp('info', 'main.js: QR code data received from whatsapp-logic (app.whenReady).');
                 // Solo procesar QR si es válido (no 'SESSION_INVALID')
                 if (qr && qr !== 'SESSION_INVALID') {
                     qrcode.toDataURL(qr, (err, url) => {
                         if (err) {
-                            logToRenderer('error', 'main.js: Error generating QR code data URL (initialize-client):', err);
+                            logApp('error', 'main.js: Error generating QR code data URL (initialize-client):', err);
                             if (mainWindow) mainWindow.webContents.send('qrcode', ''); // Send empty string on error
                             return;
                         }
-                        logToRenderer('info', 'main.js: QR code data URL generated (app.whenReady). Sending to renderer.');
+                        logApp('info', 'main.js: QR code data URL generated (app.whenReady). Sending to renderer.');
                         if (mainWindow) mainWindow.webContents.send('qrcode', url);
                     });
                 } else {
-                    logToRenderer('info', 'main.js: Ignoring invalid QR code (SESSION_INVALID) from whatsapp-logic.');
+                    logApp('info', 'main.js: Ignoring invalid QR code (SESSION_INVALID) from whatsapp-logic.');
                 }
             },
             () => {
-                logToRenderer('info', 'main.js: Client ready event - sending ready to renderer (app startup)');
+                logApp('info', 'main.js: Client ready event - sending ready to renderer (app startup)');
                 if (mainWindow) {
                     console.log("main.js: Sending 'ready' event to renderer (app startup)");
                     mainWindow.webContents.send('ready');
@@ -462,7 +495,7 @@ if (!gotTheLock) {
             (reason) => {
                 const campaign = whatsappLogic.getCampaignStatus();
                 if (campaignPersistence.saveFull(campaign)) {
-                    logToRenderer('info', 'main.js: Persisted campaign state on disconnect.', summarizeCampaignForLog(campaign));
+                    logApp('info', 'main.js: Persisted campaign state on disconnect.', summarizeCampaignForLog(campaign));
                 }
                 if (mainWindow) mainWindow.webContents.send('disconnected', reason);
             },
@@ -475,8 +508,8 @@ if (!gotTheLock) {
         if (storedCampaign && (storedCampaign.status === 'running' || storedCampaign.status === 'paused')) {
             const cfg = storedCampaign.config;
             if (cfg && typeof cfg.pausaCada !== 'undefined' && typeof cfg.excelPath === 'string' && cfg.excelPath.length > 0) {
-                logToRenderer('info', 'main.js: Detected a valid persisted campaign on startup.', summarizeCampaignForLog(storedCampaign));
-                whatsappLogic.restartSendingFromState(storedCampaign, handleCampaignProgress, logToRenderer, (countdownData) => {
+                logApp('info', 'main.js: Detected a valid persisted campaign on startup.', summarizeCampaignForLog(storedCampaign));
+                whatsappLogic.restartSendingFromState(storedCampaign, handleCampaignProgress, logToPanel, (countdownData) => {
                     // Send countdown updates to renderer
                     // console.log('main.js: Received countdown update from whatsapp-logic:', countdownData);
                     if (mainWindow) {
@@ -487,19 +520,19 @@ if (!gotTheLock) {
                     }
                 });
             } else {
-                logToRenderer('info', 'main.js: Detected corrupt or incomplete campaign state. Clearing state.');
+                logApp('info', 'main.js: Detected corrupt or incomplete campaign state. Clearing state.');
                 campaignPersistence.clear();
             }
         } else if (storedCampaign && (storedCampaign.status === 'stopped' || storedCampaign.status === 'finished')) {
             // A campaign the user explicitly stopped (or that already finished) must NOT be
             // auto-resumed — that would re-send messages. Clear the persisted state instead.
-            logToRenderer('info', `main.js: Persisted campaign was '${storedCampaign.status}'; not resuming, clearing state.`);
+            logApp('info', `main.js: Persisted campaign was '${storedCampaign.status}'; not resuming, clearing state.`);
             campaignPersistence.clear();
         }
 
         // Resúmenes de envío: el «periodic» de cada 30 minutos se mira una vez por minuto,
         // y lo que quedó en cola de la sesión anterior sale al rato de abrir la app.
-        const reportTick = setInterval(() => reportSender.onTick(whatsappLogic.getCampaignStatus()), 60 * 1000);
+        const reportTick = setInterval(() => { if (!TEST_MODE) reportSender.onTick(whatsappLogic.getCampaignStatus()); }, 60 * 1000);
         reportTick.unref();
         setTimeout(() => { void reportSender.flush(); }, 30 * 1000).unref();
 
@@ -524,7 +557,7 @@ if (!gotTheLock) {
 
     // FASE 8: Cleanup mejorado de procesos Puppeteer antes de quit
     app.on('before-quit', async (event) => {
-        logToRenderer('info', 'main.js: App is quitting, cleaning up browser processes...');
+        logApp('info', 'main.js: App is quitting, cleaning up browser processes...');
 
         try {
             // Prevenir quit inmediato para dar tiempo al cleanup
@@ -533,17 +566,17 @@ if (!gotTheLock) {
             // FASE 8: Sistema de cleanup con pasos ordenados y timeouts
             const cleanupSteps = [
                 {
-                    name: 'Deteniendo prevención de suspensión...',
+                    name: 'Cerrando...',
                     fn: () => allowSystemSleep('App closing'),
                     timeout: 2000
                 },
                 {
-                    name: 'Cerrando procesos de Chrome...',
+                    name: 'Liberando recursos...',
                     fn: () => whatsappLogic.forceReleaseChromeProcesses(),
                     timeout: 15000
                 },
                 {
-                    name: 'Desconectando cliente de WhatsApp...',
+                    name: 'Desconectando WhatsApp...',
                     fn: () => whatsappLogic.destroyClientInstance(),
                     timeout: 30000
                 }
@@ -563,19 +596,19 @@ if (!gotTheLock) {
                             setTimeout(() => reject(new Error(`Timeout: ${step.name}`)), step.timeout)
                         )
                     ]);
-                    logToRenderer('info', `main.js: Cleanup step completed: ${step.name}`);
+                    logApp('info', `main.js: Cleanup step completed: ${step.name}`);
                 } catch (stepError) {
-                    logToRenderer('warn', `main.js: Cleanup step failed/timeout: ${step.name}`, stepError.message);
+                    logApp('warn', `main.js: Cleanup step failed/timeout: ${step.name}`, stepError.message);
                     // Continuar con el siguiente paso aunque este falle
                 }
             }
 
             // Enviar estado final
             if (mainWindow && !mainWindow.isDestroyed()) {
-                mainWindow.webContents.send('update-closing-status', 'Finalizando aplicación...');
+                mainWindow.webContents.send('update-closing-status', 'Cerrando la aplicación...');
             }
 
-            logToRenderer('info', 'main.js: Browser cleanup completed, quitting app...');
+            logApp('info', 'main.js: Browser cleanup completed, quitting app...');
 
             // Dar un pequeño delay para que se muestre el último mensaje
             await new Promise(resolve => setTimeout(resolve, 300));
@@ -583,7 +616,7 @@ if (!gotTheLock) {
             // Permitir quit después del cleanup
             app.exit(0);
         } catch (error) {
-            logToRenderer('error', 'main.js: Error during browser cleanup:', error);
+            logApp('error', 'main.js: Error during browser cleanup:', error);
             // Quit anyway even if cleanup fails
             app.exit(1);
         }
@@ -598,7 +631,7 @@ if (!gotTheLock) {
     // --- Process Message Listener for Bot Events ---
     process.on('message', (message) => {
         if (message.type === 'browser-closed') {
-            logToRenderer('info', 'main.js: Browser closed event received from whatsapp-logic:', message);
+            logApp('info', 'main.js: Browser closed event received from whatsapp-logic:', message);
             if (mainWindow) {
                 mainWindow.webContents.send('browser-closed', message);
             }
@@ -607,6 +640,8 @@ if (!gotTheLock) {
 
     // --- IPC Handlers ---
 
+    ipcMain.handle('get-test-mode', () => TEST_MODE);
+
     // Query the true status from whatsapp-logic
     ipcMain.handle('get-campaign-status', () => {
         return withoutFailedList(whatsappLogic.getCampaignStatus());
@@ -614,7 +649,7 @@ if (!gotTheLock) {
 
     // Save campaign configuration before starting
     ipcMain.handle('save-campaign-config', (event, config) => {
-        logToRenderer('info', 'main.js: Saving campaign config.', summarizeConfigForLog(config));
+        logApp('info', 'main.js: Saving campaign config.', summarizeConfigForLog(config));
         const campaignToStore = {
             id: `campaign-${Date.now()}`,
             status: 'inactive',
@@ -629,45 +664,45 @@ if (!gotTheLock) {
 
     // Update a paused campaign's configuration
     ipcMain.handle('update-campaign-config', (event, newConfig) => {
-        logToRenderer(`main.js: update-campaign-config called with new config:`, summarizeConfigForLog(newConfig));
+        logApp(`main.js: update-campaign-config called with new config:`, summarizeConfigForLog(newConfig));
         try {
             const updatedCampaign = whatsappLogic.updateActiveCampaignConfig(newConfig);
             if (updatedCampaign) {
                 campaignPersistence.onProgress(updatedCampaign);
                 return { success: true, campaign: withoutFailedList(updatedCampaign) };
             } else {
-                return { success: false, error: 'Cannot update config - campaign not paused' };
+                return { success: false, error: 'La campaña tiene que estar en pausa para cambiar la configuración.' };
             }
         } catch (error) {
-            logToRenderer(`main.js: Error updating campaign config:`, error.message);
+            logApp(`main.js: Error updating campaign config:`, error.message);
             return { success: false, error: error.message };
         }
     });
 
     // IPC handler to re-initialize the client when requested from the renderer process
     ipcMain.handle('initialize-client', () => {
-        logToRenderer('info', 'main.js: initialize-client IPC called. Re-initializing WhatsApp client...');
+        logApp('info', 'main.js: initialize-client IPC called. Re-initializing WhatsApp client...');
         whatsappLogic.initializeClient(
             SESSION_PATH,
             (qr) => {
-                logToRenderer('info', 'main.js: QR code data received from whatsapp-logic (initialize-client IPC).');
+                logApp('info', 'main.js: QR code data received from whatsapp-logic (initialize-client IPC).');
                 // Solo procesar QR si es válido (no 'SESSION_INVALID')
                 if (qr && qr !== 'SESSION_INVALID') {
                     qrcode.toDataURL(qr, (err, url) => {
                         if (err) {
-                            logToRenderer('error', 'main.js: Error generating QR code data URL (initialize-client IPC):', err);
+                            logApp('error', 'main.js: Error generating QR code data URL (initialize-client IPC):', err);
                             if (mainWindow) mainWindow.webContents.send('qrcode', ''); // Send empty string on error
                             return;
                         }
-                        logToRenderer('info', 'main.js: QR code data URL generated (initialize-client IPC). Sending to renderer.');
+                        logApp('info', 'main.js: QR code data URL generated (initialize-client IPC). Sending to renderer.');
                         if (mainWindow) mainWindow.webContents.send('qrcode', url);
                     });
                 } else {
-                    logToRenderer('info', 'main.js: Ignoring invalid QR code (SESSION_INVALID) from whatsapp-logic (initialize-client IPC).');
+                    logApp('info', 'main.js: Ignoring invalid QR code (SESSION_INVALID) from whatsapp-logic (initialize-client IPC).');
                 }
             },
             () => {
-                logToRenderer('info', 'main.js: Client ready event - sending ready to renderer (initialize-client IPC)');
+                logApp('info', 'main.js: Client ready event - sending ready to renderer (initialize-client IPC)');
                 if (mainWindow) {
                     console.log("main.js: Sending 'ready' event to renderer (initialize-client IPC)");
                     mainWindow.webContents.send('ready');
@@ -678,7 +713,7 @@ if (!gotTheLock) {
             (reason) => {
                 const campaign = whatsappLogic.getCampaignStatus();
                 if (campaignPersistence.saveFull(campaign)) {
-                    logToRenderer('info', 'main.js: Persisted campaign state on disconnect.', summarizeCampaignForLog(campaign));
+                    logApp('info', 'main.js: Persisted campaign state on disconnect.', summarizeCampaignForLog(campaign));
                 }
                 if (mainWindow) mainWindow.webContents.send('disconnected', reason);
             },
@@ -689,20 +724,20 @@ if (!gotTheLock) {
 
     // Start a new campaign
     ipcMain.handle('start-sending', (event, config) => {
-        logToRenderer('info', 'main.js: start-sending IPC called with config:', summarizeConfigForLog(config));
+        logApp('info', 'main.js: start-sending IPC called with config:', summarizeConfigForLog(config));
         try {
             // NUEVO: Prevenir sleep del sistema durante campaña
             preventSystemSleep('Campaign started');
 
-            whatsappLogic.startSending(config, handleCampaignProgress, logToRenderer, 0, null, (countdownData) => {
+            whatsappLogic.startSending(config, handleCampaignProgress, logToPanel, 0, null, (countdownData) => {
                 // Send countdown updates to renderer
                 if (mainWindow) {
                     mainWindow.webContents.send('countdown-update', countdownData);
                 }
             });
-            logToRenderer('info', 'main.js: start-sending completed successfully');
+            logApp('info', 'main.js: start-sending completed successfully');
         } catch (error) {
-            logToRenderer('error', 'main.js: Error in start-sending:', error);
+            logApp('error', 'main.js: Error in start-sending:', error);
             // NUEVO: Permitir sleep si hay error
             allowSystemSleep('Campaign error');
             throw error;
@@ -711,7 +746,7 @@ if (!gotTheLock) {
 
     // Pause the currently running campaign
     ipcMain.handle('pause-sending', (event, campaignId) => {
-        logToRenderer(`main.js: pause-sending called for campaign ${campaignId}`);
+        logApp(`main.js: pause-sending called for campaign ${campaignId}`);
         whatsappLogic.pauseSending(campaignId);
         // NUEVO: Permitir sleep cuando campaña está pausada
         allowSystemSleep('Campaign paused');
@@ -719,7 +754,7 @@ if (!gotTheLock) {
 
     // Resume the currently paused campaign
     ipcMain.handle('resume-sending', (event, campaignId) => {
-        logToRenderer(`main.js: resume-sending called for campaign ${campaignId}`);
+        logApp(`main.js: resume-sending called for campaign ${campaignId}`);
         whatsappLogic.resumeSending(campaignId);
         // NUEVO: Prevenir sleep cuando campaña se reanuda
         preventSystemSleep('Campaign resumed');
@@ -727,7 +762,7 @@ if (!gotTheLock) {
 
     // Stop the currently active campaign
     ipcMain.handle('stop-sending', (event, campaignId) => {
-        logToRenderer(`main.js: stop-sending called for campaign ${campaignId}`);
+        logApp(`main.js: stop-sending called for campaign ${campaignId}`);
         whatsappLogic.stopSending(campaignId, 'user_request');
         // NUEVO: Permitir sleep cuando campaña se detiene
         allowSystemSleep('Campaign stopped');
@@ -735,16 +770,16 @@ if (!gotTheLock) {
 
     // Clear all campaign data
     ipcMain.handle('clear-campaign-state', () => {
-        logToRenderer('info', 'main.js: clear-campaign-state called.');
+        logApp('info', 'main.js: clear-campaign-state called.');
         // First stop any active campaign to prevent the sending loop from continuing
         const currentCampaign = whatsappLogic.getCampaignStatus();
         if (currentCampaign.id && (currentCampaign.status === 'running' || currentCampaign.status === 'paused')) {
-            logToRenderer('info', `main.js: Stopping active campaign ${currentCampaign.id} before clearing.`);
+            logApp('info', `main.js: Stopping active campaign ${currentCampaign.id} before clearing.`);
             whatsappLogic.stopSending(currentCampaign.id, 'new_campaign');
         }
         whatsappLogic.clearCampaign();
         campaignPersistence.clear();
-        logToRenderer('info', 'main.js: Persisted campaign store cleared.');
+        logApp('info', 'main.js: Persisted campaign store cleared.');
         // NUEVO: Permitir sleep cuando campaña se limpia
         allowSystemSleep('Campaign cleared');
         return withoutFailedList(whatsappLogic.getCampaignStatus());
@@ -764,18 +799,18 @@ if (!gotTheLock) {
                     if (qr && qr !== 'SESSION_INVALID') {
                         qrcode.toDataURL(qr, (err, url) => {
                             if (err) {
-                                logToRenderer('Error generating QR code data URL on logout:', err);
+                                logApp('Error generating QR code data URL on logout:', err);
                                 if (mainWindow) mainWindow.webContents.send('qrcode', '');
                                 return;
                             }
                             if (mainWindow) mainWindow.webContents.send('qrcode', url);
                         });
                     } else {
-                        logToRenderer('info', 'main.js: Ignoring invalid QR code (SESSION_INVALID) from whatsapp-logic (logout).');
+                        logApp('info', 'main.js: Ignoring invalid QR code (SESSION_INVALID) from whatsapp-logic (logout).');
                     }
                 },
                 () => {
-                    logToRenderer('info', 'main.js: Client ready event - sending ready to renderer (logout)');
+                    logApp('info', 'main.js: Client ready event - sending ready to renderer (logout)');
                     if (mainWindow) {
                         console.log("main.js: Sending 'ready' event to renderer (logout)");
                         mainWindow.webContents.send('ready');
@@ -786,7 +821,7 @@ if (!gotTheLock) {
                 (reason) => {
                     const campaign = whatsappLogic.getCampaignStatus();
                     if (campaignPersistence.saveFull(campaign)) {
-                        logToRenderer('info', 'main.js: Persisted campaign state on disconnect.', summarizeCampaignForLog(campaign));
+                        logApp('info', 'main.js: Persisted campaign state on disconnect.', summarizeCampaignForLog(campaign));
                     }
                     if (mainWindow) mainWindow.webContents.send('disconnected', reason);
                 },
@@ -797,7 +832,7 @@ if (!gotTheLock) {
             );
             return { success: true };
         } catch (error) {
-            logToRenderer('error', 'Failed to logout and clear session:', error);
+            logApp('error', 'Failed to logout and clear session:', error);
             return { success: false, error: error.message };
         }
     });
@@ -809,14 +844,14 @@ if (!gotTheLock) {
         const timestamp = new Date().toISOString();
         try {
             console.log(`[${timestamp}] main.js: >>>>>> CHECK-AND-RECONNECT IPC HANDLER <<<<<<`);
-            logToRenderer('info', 'main.js: check-and-reconnect IPC called');
+            logApp('info', 'main.js: check-and-reconnect IPC called');
             const isHealthy = await whatsappLogic.checkAndReconnectIfNeeded();
             console.log(`[${timestamp}] main.js: Health check result: ${isHealthy ? 'HEALTHY' : 'RECONNECTING'}`);
-            logToRenderer('info', `main.js: Connection health check result: ${isHealthy ? 'healthy' : 'reconnecting'}`);
+            logApp('info', `main.js: Connection health check result: ${isHealthy ? 'healthy' : 'reconnecting'}`);
             return { success: true, isHealthy };
         } catch (error) {
             console.error(`[${timestamp}] main.js: Error in check-and-reconnect: ${error.message}`);
-            logToRenderer('error', 'main.js: Error in check-and-reconnect:', error.message);
+            logApp('error', 'main.js: Error in check-and-reconnect:', error.message);
             return { success: false, error: error.message };
         }
     });
@@ -826,14 +861,14 @@ if (!gotTheLock) {
         const timestamp = new Date().toISOString();
         try {
             console.log(`[${timestamp}] main.js: >>>>>> FORCE-RECONNECT IPC HANDLER <<<<<<`);
-            logToRenderer('info', 'main.js: force-reconnect IPC called');
+            logApp('info', 'main.js: force-reconnect IPC called');
             await whatsappLogic.forceReconnect();
             console.log(`[${timestamp}] main.js: Force reconnect initiated successfully`);
-            logToRenderer('info', 'main.js: Force reconnect initiated');
+            logApp('info', 'main.js: Force reconnect initiated');
             return { success: true };
         } catch (error) {
             console.error(`[${timestamp}] main.js: Error in force-reconnect: ${error.message}`);
-            logToRenderer('error', 'main.js: Error in force-reconnect:', error.message);
+            logApp('error', 'main.js: Error in force-reconnect:', error.message);
             return { success: false, error: error.message };
         }
     });
@@ -855,7 +890,7 @@ if (!gotTheLock) {
             const serverUrl = config.serverUrl;
 
             // Log which server we're connecting to
-            logToRenderer('info', 'main.js: Login attempt using server:', serverUrl, 'Mode:', config.isPackaged ? 'production (packaged)' : 'development (unpacked)');
+            logApp('info', 'main.js: Login attempt using server:', serverUrl, 'Mode:', config.isPackaged ? 'production (packaged)' : 'development (unpacked)');
 
             // NUEVO: Verificar si existe device_id en licencia almacenada
             let storedDeviceId = null;
@@ -863,12 +898,12 @@ if (!gotTheLock) {
                 const licenseStore = new Store({ name: 'license-data' });
                 storedDeviceId = licenseStore.get('device_unique_id');
                 if (storedDeviceId) {
-                    logToRenderer('info', 'main.js: Found stored device_id, will include in login request');
+                    logApp('info', 'main.js: Found stored device_id, will include in login request');
                 } else {
-                    logToRenderer('info', 'main.js: No device_id found in stored license');
+                    logApp('info', 'main.js: No device_id found in stored license');
                 }
             } catch (error) {
-                logToRenderer('warn', 'main.js: Error checking for stored device_id:', error.message);
+                logApp('warn', 'main.js: Error checking for stored device_id:', error.message);
             }
 
             // NUEVO: Incluir device_id en el POST data si existe
@@ -892,23 +927,23 @@ if (!gotTheLock) {
                     let data = '';
                     res.on('data', (chunk) => data += chunk);
                     res.on('end', () => {
-                        logToRenderer('info', 'main.js: Login response received - Status:', res.statusCode, 'Content-Type:', res.headers['content-type'], 'Data length:', data.length);
+                        logApp('info', 'main.js: Login response received - Status:', res.statusCode, 'Content-Type:', res.headers['content-type'], 'Data length:', data.length);
                         try {
                             const response = JSON.parse(data);
                             if (res.statusCode === 200) {
                                 // Validate that we have required data
                                 if (!response.token) {
-                                    logToRenderer('info', 'main.js: Login failed - no token in response');
-                                    resolve({ success: false, error: 'No token received from server' });
+                                    logApp('info', 'main.js: Login failed - no token in response');
+                                    resolve({ success: false, error: 'El servidor no respondió como se esperaba. Probá de nuevo en unos minutos.' });
                                     return;
                                 }
 
                                 if (!response.license) {
-                                    logToRenderer('info', 'main.js: Login failed - no license data in response');
-                                    logToRenderer('info', 'main.js: Full response object:', redactTokenField(response));
+                                    logApp('info', 'main.js: Login failed - no license data in response');
+                                    logApp('info', 'main.js: Full response object:', redactTokenField(response));
                                     resolve({
                                         success: false,
-                                        error: 'No license data received from server',
+                                        error: 'Esta cuenta no tiene una licencia. Contactá al administrador.',
                                         reason: 'no_license_data'
                                     });
                                     return;
@@ -916,34 +951,34 @@ if (!gotTheLock) {
 
                                 // Validate license status
                                 const licenseStatus = response.license.status;
-                                logToRenderer('info', 'main.js: Login license status:', licenseStatus);
-                                logToRenderer('info', 'main.js: Full license object:', response.license);
+                                logApp('info', 'main.js: Login license status:', licenseStatus);
+                                logApp('info', 'main.js: Full license object:', response.license);
 
                                 if (licenseStatus === 'suspended') {
-                                    logToRenderer('info', 'main.js: Login blocked - license suspended');
+                                    logApp('info', 'main.js: Login blocked - license suspended');
                                     resolve({
                                         success: false,
-                                        error: 'Licencia suspendida',
+                                        error: 'Tu licencia está suspendida. Contactá al administrador.',
                                         reason: 'suspended'
                                     });
                                     return;
                                 }
 
                                 if (licenseStatus === 'expired') {
-                                    logToRenderer('info', 'main.js: Login blocked - license expired');
+                                    logApp('info', 'main.js: Login blocked - license expired');
                                     resolve({
                                         success: false,
-                                        error: 'Licencia expirada',
+                                        error: 'Tu licencia está vencida. Contactá al administrador.',
                                         reason: 'expired'
                                     });
                                     return;
                                 }
 
                                 if (licenseStatus !== 'active') {
-                                    logToRenderer('info', 'main.js: Login blocked - invalid license status:', licenseStatus);
+                                    logApp('info', 'main.js: Login blocked - invalid license status:', licenseStatus);
                                     resolve({
                                         success: false,
-                                        error: 'Estado de licencia inválido',
+                                        error: 'Tu licencia no está activa. Contactá al administrador.',
                                         reason: 'invalid_status'
                                     });
                                     return;
@@ -958,13 +993,13 @@ if (!gotTheLock) {
                                         const endDate = parseServerDate(response.license?.end_date);
                                         const serverTime = new Date(validateServerTime(response.server_time));
                                         loginDaysRemaining = calculateDaysRemaining(endDate, serverTime);
-                                        logToRenderer('info', 'main.js: Login - calculated days remaining:', loginDaysRemaining);
+                                        logApp('info', 'main.js: Login - calculated days remaining:', loginDaysRemaining);
                                     } catch (error) {
                                         console.warn('Error calculando días restantes en login:', error.message);
                                         loginDaysRemaining = null;
                                     }
                                 } else {
-                                    logToRenderer('info', 'main.js: Login - server provided days remaining:', loginDaysRemaining);
+                                    logApp('info', 'main.js: Login - server provided days remaining:', loginDaysRemaining);
                                 }
 
                                 // Store token, license and user data locally with fresh days_remaining
@@ -981,7 +1016,7 @@ if (!gotTheLock) {
                                     is_expired: response.license?.is_expired || false
                                 };
 
-                                logToRenderer('info', 'main.js: Storing login data - token:', !!response.token, 'license status:', response.license.status, 'days remaining:', loginDaysRemaining);
+                                logApp('info', 'main.js: Storing login data - token:', !!response.token, 'license status:', response.license.status, 'days remaining:', loginDaysRemaining);
                                 licenseStore.set('auth_token', response.token);
                                 licenseStore.set('license', licenseToStore);
                                 licenseStore.set('user', response.user);
@@ -993,7 +1028,7 @@ if (!gotTheLock) {
                                 licenseStore.set('last_validation', Date.now());
                                 licenseStore.set('last_check', Date.now()); // Agregar timestamp de última verificación
                                 licenseStore.set('device_unique_id', response.device_unique_id || null); // Agregar almacenamiento del device_unique_id
-                                logToRenderer('info', 'main.js: Login data stored successfully with fresh days_remaining');
+                                logApp('info', 'main.js: Login data stored successfully with fresh days_remaining');
 
                                 // Return response with calculated days_remaining
                                 const loginResponse = {
@@ -1002,27 +1037,27 @@ if (!gotTheLock) {
                                 };
                                 resolve({ success: true, ...loginResponse });
                             } else {
-                                logToRenderer('info', 'main.js: Login failed with response:', response);
-                                resolve({ success: false, error: response.error });
+                                logApp('info', 'main.js: Login failed with response:', response);
+                                resolve({ success: false, error: typeof response.error === 'string' && response.error ? response.error : 'No se pudo iniciar sesión. Probá de nuevo.' });
                             }
                         } catch (e) {
-                            logToRenderer('info', 'main.js: Login failed - invalid JSON response:', e.message);
-                            logToRenderer('info', 'main.js: Raw response data that failed to parse (first 300 chars):', data.substring(0, 300));
-                            resolve({ success: false, error: 'Invalid response from server' });
+                            logApp('info', 'main.js: Login failed - invalid JSON response:', e.message);
+                            logApp('info', 'main.js: Raw response data that failed to parse (first 300 chars):', data.substring(0, 300));
+                            resolve({ success: false, error: 'El servidor no respondió como se esperaba. Probá de nuevo en unos minutos.' });
                         }
                     });
                 });
 
                 req.on('error', (err) => {
-                    logToRenderer('info', 'main.js: Login request failed with error:', err.message, 'Code:', err.code);
-                    resolve({ success: false, error: 'Connection failed' });
+                    logApp('info', 'main.js: Login request failed with error:', err.message, 'Code:', err.code);
+                    resolve({ success: false, error: 'No se pudo conectar con el servidor. Revisá tu conexión a internet.' });
                 });
 
                 req.write(postData);
                 req.end();
             });
         } catch (error) {
-            return { success: false, error: 'Internal error' };
+            return { success: false, error: 'No se pudo iniciar sesión. Probá de nuevo.' };
         }
     });
 
@@ -1040,7 +1075,7 @@ if (!gotTheLock) {
                 return {
                     valid: false,
                     reason: 'no_license',
-                    message: 'Verifique sus credenciales para acceder'
+                    message: 'Iniciá sesión para continuar'
                 };
             }
 
@@ -1048,17 +1083,17 @@ if (!gotTheLock) {
                 return {
                     valid: false,
                     reason: 'no_license_data',
-                    message: 'Contacte al administrador para activar su licencia'
+                    message: 'Contactá al administrador para activar tu licencia'
                 };
             }
 
             // Check if we need to refresh from server (every 7 days)
             const needsRefresh = !lastCheck || (Date.now() - lastCheck) > config.licenseCheckInterval;
-            logToRenderer('info', 'main.js: License check - needsRefresh:', needsRefresh, 'lastCheck:', lastCheck, 'interval:', config.licenseCheckInterval);
+            logApp('info', 'main.js: License check - needsRefresh:', needsRefresh, 'lastCheck:', lastCheck, 'interval:', config.licenseCheckInterval);
 
             if (needsRefresh) {
                 // Refresh from server
-                logToRenderer('info', 'main.js: License check needs refresh, making server request');
+                logApp('info', 'main.js: License check needs refresh, making server request');
                 const http = require('http');
                 const https = require('https');
                 const serverUrl = config.serverUrl;
@@ -1077,9 +1112,9 @@ if (!gotTheLock) {
                     };
                     if (storedDeviceId) {
                         requestHeaders['X-Device-ID'] = storedDeviceId;
-                        logToRenderer('info', 'main.js: Including device_id in check_license request');
+                        logApp('info', 'main.js: Including device_id in check_license request');
                     } else {
-                        logToRenderer('info', 'main.js: No device_id found for check_license request');
+                        logApp('info', 'main.js: No device_id found for check_license request');
                     }
 
                     const req = client.request(`${serverUrl}/check_license`, {
@@ -1087,45 +1122,45 @@ if (!gotTheLock) {
                         headers: requestHeaders
                     }, (res) => {
                         const serverResponseStart = Date.now();
-                        logToRenderer('info', `main.js: Server request initiated, waiting for response (request time: ${serverResponseStart - serverRequestStart}ms)`);
+                        logApp('info', `main.js: Server request initiated, waiting for response (request time: ${serverResponseStart - serverRequestStart}ms)`);
                         let data = '';
                         res.on('data', (chunk) => data += chunk);
                         res.on('end', () => {
                             const serverResponseEnd = Date.now();
-                            logToRenderer('info', `main.js: Server response received, total time: ${serverResponseEnd - serverRequestStart}ms`);
+                            logApp('info', `main.js: Server response received, total time: ${serverResponseEnd - serverRequestStart}ms`);
 
                             // ENHANCED DIAGNOSTIC LOGGING - Validate response before parsing
                             const responseTimestamp = new Date().toISOString();
-                            logToRenderer('info', `main.js: DIAGNOSTIC - Response received at: ${responseTimestamp}`);
-                            logToRenderer('info', `main.js: DIAGNOSTIC - Response status code: ${res.statusCode}`);
-                            logToRenderer('info', `main.js: DIAGNOSTIC - Content-Type: ${res.headers['content-type']}`);
-                            logToRenderer('info', `main.js: DIAGNOSTIC - Response data length: ${data.length} bytes`);
-                            logToRenderer('info', `main.js: DIAGNOSTIC - Response headers:`, res.headers);
-                            logToRenderer('info', `main.js: DIAGNOSTIC - Response data preview (first 200 chars): ${redactTokens(data).substring(0, 200)}`);
+                            logApp('info', `main.js: DIAGNOSTIC - Response received at: ${responseTimestamp}`);
+                            logApp('info', `main.js: DIAGNOSTIC - Response status code: ${res.statusCode}`);
+                            logApp('info', `main.js: DIAGNOSTIC - Content-Type: ${res.headers['content-type']}`);
+                            logApp('info', `main.js: DIAGNOSTIC - Response data length: ${data.length} bytes`);
+                            logApp('info', `main.js: DIAGNOSTIC - Response headers:`, res.headers);
+                            logApp('info', `main.js: DIAGNOSTIC - Response data preview (first 200 chars): ${redactTokens(data).substring(0, 200)}`);
 
                             // Check if response looks like HTML error page
                             const isHtmlResponse = data.trim().startsWith('<') && data.includes('</html>');
                             if (isHtmlResponse) {
-                                logToRenderer('error', `main.js: DIAGNOSTIC - Server returned HTML instead of JSON! This indicates a server error.`);
-                                logToRenderer('error', `main.js: DIAGNOSTIC - HTML Response (first 500 chars): ${data.substring(0, 500)}`);
-                                logToRenderer('error', `main.js: DIAGNOSTIC - Full response length: ${data.length}, suggesting server error page`);
+                                logApp('error', `main.js: DIAGNOSTIC - Server returned HTML instead of JSON! This indicates a server error.`);
+                                logApp('error', `main.js: DIAGNOSTIC - HTML Response (first 500 chars): ${data.substring(0, 500)}`);
+                                logApp('error', `main.js: DIAGNOSTIC - Full response length: ${data.length}, suggesting server error page`);
                             }
 
                             // Additional diagnostic checks for common issues
                             if (data.length === 0) {
-                                logToRenderer('error', `main.js: DIAGNOSTIC - Empty response body received - possible network issue`);
+                                logApp('error', `main.js: DIAGNOSTIC - Empty response body received - possible network issue`);
                             }
 
                             if (res.statusCode >= 500) {
-                                logToRenderer('error', `main.js: DIAGNOSTIC - Server error (5xx) - backend service issue`);
+                                logApp('error', `main.js: DIAGNOSTIC - Server error (5xx) - backend service issue`);
                             }
 
                             if (res.statusCode === 404) {
-                                logToRenderer('error', `main.js: DIAGNOSTIC - Endpoint not found (404) - check server URL and endpoint path`);
+                                logApp('error', `main.js: DIAGNOSTIC - Endpoint not found (404) - check server URL and endpoint path`);
                             }
 
                             if (res.statusCode === 401 || res.statusCode === 403) {
-                                logToRenderer('error', `main.js: DIAGNOSTIC - Authentication/Authorization error (${res.statusCode}) - check token validity`);
+                                logApp('error', `main.js: DIAGNOSTIC - Authentication/Authorization error (${res.statusCode}) - check token validity`);
                             }
 
                             try {
@@ -1134,14 +1169,14 @@ if (!gotTheLock) {
                                 // Rotación de la clave del servidor: si trae un token nuevo, reemplaza al guardado.
                                 if (res.statusCode === 200 && isRenewedToken(token, response)) {
                                     licenseStore.set('auth_token', response.token);
-                                    logToRenderer('info', 'main.js: License server issued a renewed token; stored it in place of the previous one');
+                                    logApp('info', 'main.js: License server issued a renewed token; stored it in place of the previous one');
                                 }
 
                                 // DIAGNOSTIC LOGGING - Validate parsed response structure
-                                logToRenderer('info', `main.js: DIAGNOSTIC - Parsed response keys: ${Object.keys(response || {}).join(', ')}`);
-                                logToRenderer('info', `main.js: DIAGNOSTIC - Response.valid: ${response?.valid} (type: ${typeof response?.valid})`);
-                                logToRenderer('info', `main.js: DIAGNOSTIC - Response.license exists: ${!!response?.license}`);
-                                logToRenderer('info', `main.js: DIAGNOSTIC - Response.license keys: ${response?.license ? Object.keys(response.license).join(', ') : 'N/A'}`);
+                                logApp('info', `main.js: DIAGNOSTIC - Parsed response keys: ${Object.keys(response || {}).join(', ')}`);
+                                logApp('info', `main.js: DIAGNOSTIC - Response.valid: ${response?.valid} (type: ${typeof response?.valid})`);
+                                logApp('info', `main.js: DIAGNOSTIC - Response.license exists: ${!!response?.license}`);
+                                logApp('info', `main.js: DIAGNOSTIC - Response.license keys: ${response?.license ? Object.keys(response.license).join(', ') : 'N/A'}`);
 
                                 if (res.statusCode === 200 && response.valid && response.license) {
                                     // Handle new response format with detailed license info
@@ -1182,7 +1217,7 @@ if (!gotTheLock) {
                                         licenseStore.set('user', response.user);
                                         licenseStore.set('server_time', validateServerTime(response.server_time));
                                         licenseStore.set('last_check', Date.now());
-                                        logToRenderer('info', 'main.js: License check - stored fresh days_remaining:', daysRemaining);
+                                        logApp('info', 'main.js: License check - stored fresh days_remaining:', daysRemaining);
                                         resolve({
                                             valid: true,
                                             license: response.license,
@@ -1194,7 +1229,7 @@ if (!gotTheLock) {
                                         resolve({
                                             valid: false,
                                             reason: 'suspended',
-                                            message: response.message || 'Licencia suspendida',
+                                            message: response.message || 'Tu licencia está suspendida',
                                             license: { ...response.license, days_remaining: daysRemaining },
                                             user: response.user
                                         });
@@ -1202,7 +1237,7 @@ if (!gotTheLock) {
                                         resolve({
                                             valid: false,
                                             reason: 'expired',
-                                            message: response.message || 'Licencia expirada',
+                                            message: response.message || 'Tu licencia está vencida',
                                             license: { ...response.license, days_remaining: daysRemaining },
                                             user: response.user
                                         });
@@ -1210,29 +1245,29 @@ if (!gotTheLock) {
                                         resolve({
                                             valid: false,
                                             reason: 'invalid_status',
-                                            message: response.message || 'Estado de licencia inválido',
+                                            message: response.message || 'Tu licencia no está activa',
                                             license: { ...response.license, days_remaining: daysRemaining },
                                             user: response.user
                                         });
                                     }
                                 } else {
                                     // DIAGNOSTIC LOGGING - Detailed analysis of why response is considered invalid
-                                    logToRenderer('error', `main.js: DIAGNOSTIC - Response considered invalid. Debugging details:`);
-                                    logToRenderer('error', `main.js: DIAGNOSTIC - Status code: ${res.statusCode} (expected: 200)`);
-                                    logToRenderer('error', `main.js: DIAGNOSTIC - Response.valid: ${response?.valid} (expected: true)`);
-                                    logToRenderer('error', `main.js: DIAGNOSTIC - Response.license exists: ${!!response?.license} (expected: true)`);
-                                    logToRenderer('error', `main.js: DIAGNOSTIC - Full response object:`, redactTokenField(response));
+                                    logApp('error', `main.js: DIAGNOSTIC - Response considered invalid. Debugging details:`);
+                                    logApp('error', `main.js: DIAGNOSTIC - Status code: ${res.statusCode} (expected: 200)`);
+                                    logApp('error', `main.js: DIAGNOSTIC - Response.valid: ${response?.valid} (expected: true)`);
+                                    logApp('error', `main.js: DIAGNOSTIC - Response.license exists: ${!!response?.license} (expected: true)`);
+                                    logApp('error', `main.js: DIAGNOSTIC - Full response object:`, redactTokenField(response));
 
                                     // Additional diagnostics for common issues
                                     if (res.statusCode !== 200) {
-                                        logToRenderer('error', `main.js: DIAGNOSTIC - HTTP error code ${res.statusCode} indicates server-side issue`);
+                                        logApp('error', `main.js: DIAGNOSTIC - HTTP error code ${res.statusCode} indicates server-side issue`);
                                     }
                                     if (response?.valid === false) {
-                                        logToRenderer('error', `main.js: DIAGNOSTIC - Server explicitly returned valid: false`);
-                                        logToRenderer('error', `main.js: DIAGNOSTIC - Server message: ${response?.message || 'No message provided'}`);
+                                        logApp('error', `main.js: DIAGNOSTIC - Server explicitly returned valid: false`);
+                                        logApp('error', `main.js: DIAGNOSTIC - Server message: ${response?.message || 'No message provided'}`);
                                     }
                                     if (!response?.license && response?.valid !== false) {
-                                        logToRenderer('error', `main.js: DIAGNOSTIC - Missing license object in response`);
+                                        logApp('error', `main.js: DIAGNOSTIC - Missing license object in response`);
                                     }
 
                                     // Check if server returned 403 with valid: false - treat as no_license to allow login
@@ -1241,7 +1276,7 @@ if (!gotTheLock) {
                                     resolve({
                                         valid: false,
                                         reason: is403WithValidFalse ? 'no_license' : 'server_invalid',
-                                        message: is403WithValidFalse ? 'Verifique sus credenciales para acceder' : 'Respuesta inválida del servidor',
+                                        message: is403WithValidFalse ? 'Iniciá sesión para continuar' : 'No se pudo verificar la licencia. Probá de nuevo más tarde.',
                                         diagnostic: {
                                             statusCode: res.statusCode,
                                             hasValidField: 'valid' in response,
@@ -1254,20 +1289,20 @@ if (!gotTheLock) {
                                 }
                             } catch (e) {
                                 // DIAGNOSTIC LOGGING - JSON parsing errors
-                                logToRenderer('error', `main.js: DIAGNOSTIC - JSON parsing failed. This is likely the root cause of server_invalid!`);
-                                logToRenderer('error', `main.js: DIAGNOSTIC - Parse error: ${e.message}`);
-                                logToRenderer('error', `main.js: DIAGNOSTIC - Raw data that failed to parse (first 500 chars): ${redactTokens(data).substring(0, 500)}`);
-                                logToRenderer('error', `main.js: DIAGNOSTIC - Data length: ${data.length}, Content-Type: ${res.headers['content-type']}`);
+                                logApp('error', `main.js: DIAGNOSTIC - JSON parsing failed. This is likely the root cause of server_invalid!`);
+                                logApp('error', `main.js: DIAGNOSTIC - Parse error: ${e.message}`);
+                                logApp('error', `main.js: DIAGNOSTIC - Raw data that failed to parse (first 500 chars): ${redactTokens(data).substring(0, 500)}`);
+                                logApp('error', `main.js: DIAGNOSTIC - Data length: ${data.length}, Content-Type: ${res.headers['content-type']}`);
 
                                 // Check if it's HTML error response
                                 if (data.trim().startsWith('<')) {
-                                    logToRenderer('error', `main.js: DIAGNOSTIC - Server returned HTML error page instead of JSON`);
-                                    logToRenderer('error', `main.js: DIAGNOSTIC - This usually means: 500 Internal Server Error, 404 Not Found, or authentication failure`);
+                                    logApp('error', `main.js: DIAGNOSTIC - Server returned HTML error page instead of JSON`);
+                                    logApp('error', `main.js: DIAGNOSTIC - This usually means: 500 Internal Server Error, 404 Not Found, or authentication failure`);
                                 }
 
                                 // If server check fails, use cached license validation
                                 const validation = validateCachedLicense(cachedLicense, licenseStore);
-                                logToRenderer('info', `main.js: DIAGNOSTIC - Falling back to cached license validation:`, validation);
+                                logApp('info', `main.js: DIAGNOSTIC - Falling back to cached license validation:`, validation);
                                 resolve(validation);
                             }
                         });
@@ -1283,7 +1318,7 @@ if (!gotTheLock) {
                 });
             } else {
                 // Use cached license validation but always recalculate days remaining
-                logToRenderer('info', 'main.js: Using cached license validation (no refresh needed)');
+                logApp('info', 'main.js: Using cached license validation (no refresh needed)');
                 const validation = validateCachedLicense(cachedLicense, licenseStore);
 
                 // Always recalculate days remaining to ensure it's current
@@ -1295,17 +1330,17 @@ if (!gotTheLock) {
                     const freshDaysRemaining = Math.max(0, Math.floor(timeDiff / (24 * 60 * 60)));
 
                     validation.license.days_remaining = freshDaysRemaining;
-                    logToRenderer('info', 'main.js: Refreshed cached days remaining:', freshDaysRemaining);
+                    logApp('info', 'main.js: Refreshed cached days remaining:', freshDaysRemaining);
                 }
 
                 return validation;
             }
         } catch (error) {
-            logToRenderer('error', 'License check error:', error);
+            logApp('error', 'License check error:', error);
             return {
                 valid: false,
                 reason: 'error',
-                message: 'Error al verificar licencia'
+                message: 'No se pudo verificar la licencia'
             };
         }
     });
@@ -1316,7 +1351,7 @@ if (!gotTheLock) {
             return {
                 valid: false,
                 reason: 'no_license_data',
-                message: 'Contacte al administrador para activar su licencia'
+                message: 'Contactá al administrador para activar tu licencia'
             };
         }
 
@@ -1335,7 +1370,7 @@ if (!gotTheLock) {
                 return {
                     valid: false,
                     reason: 'suspended',
-                    message: 'Licencia suspendida',
+                    message: 'Tu licencia está suspendida',
                     license: cachedLicense,
                     user: licenseStore.get('user')
                 };
@@ -1345,7 +1380,7 @@ if (!gotTheLock) {
                 return {
                     valid: false,
                     reason: 'expired',
-                    message: 'Licencia expirada',
+                    message: 'Tu licencia está vencida',
                     license: cachedLicense,
                     user: licenseStore.get('user')
                 };
@@ -1365,7 +1400,7 @@ if (!gotTheLock) {
             return {
                 valid: false,
                 reason: 'invalid_status',
-                message: 'Estado de licencia inválido',
+                message: 'Tu licencia no está activa',
                 license: cachedLicense,
                 user: licenseStore.get('user')
             };
@@ -1374,7 +1409,7 @@ if (!gotTheLock) {
             return {
                 valid: false,
                 reason: 'validation_error',
-                message: 'Error interno de validación',
+                message: 'No se pudo verificar la licencia',
                 license: cachedLicense,
                 user: licenseStore.get('user')
             };
@@ -1435,10 +1470,10 @@ if (!gotTheLock) {
             // Generar buffer
             const buffer = XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' });
 
-            logToRenderer('info', 'main.js: Excel template generated successfully');
+            logApp('info', 'main.js: Excel template generated successfully');
             return { success: true, buffer: buffer };
         } catch (error) {
-            logToRenderer('error', 'main.js: Failed to generate Excel template:', error);
+            logApp('error', 'main.js: Failed to generate Excel template:', error);
             return { success: false, error: error.message };
         }
     });
@@ -1446,10 +1481,10 @@ if (!gotTheLock) {
     ipcMain.handle('save-excel-template', async (event, filePath, buffer) => {
         try {
             await fs.writeFile(filePath, Buffer.from(buffer));
-            logToRenderer('info', 'main.js: Excel template saved successfully to:', filePath);
+            logApp('info', 'main.js: Excel template saved successfully to:', filePath);
             return { success: true };
         } catch (error) {
-            logToRenderer('error', 'main.js: Failed to save Excel template:', error);
+            logApp('error', 'main.js: Failed to save Excel template:', error);
             return { success: false, error: error.message };
         }
     });
@@ -1468,7 +1503,7 @@ if (!gotTheLock) {
             await fs.copyFile(originalPath, destinationPath);
             return destinationPath;
         } catch (error) {
-            logToRenderer('error', 'Failed to copy media:', error);
+            logApp('error', 'Failed to copy media:', error);
             return null;
         }
     });
@@ -1486,26 +1521,26 @@ if (!gotTheLock) {
                 throw new Error(`Disallowed file type: ${ext}`);
             }
             const fileContent = await fs.readFile(filePath);
-            logToRenderer(`main.js: Read file ${filePath}, size: ${fileContent.length} bytes.`);
+            logApp(`main.js: Read file ${filePath}, size: ${fileContent.length} bytes.`);
             return fileContent.buffer;
         } catch (error) {
-            logToRenderer('error', 'Failed to read file content:', error);
+            logApp('error', 'Failed to read file content:', error);
             return null;
         }
     });
 
     ipcMain.handle('write-excel-file', async (event, fileContentBuffer) => {
         try {
-            logToRenderer(`main.js: Writing to template, received buffer size: ${fileContentBuffer.byteLength} bytes.`);
+            logApp(`main.js: Writing to template, received buffer size: ${fileContentBuffer.byteLength} bytes.`);
             const excelDataDir = path.join(app.getPath('userData'), 'excel_data');
             await fs.mkdir(excelDataDir, { recursive: true });
             const targetPath = path.join(excelDataDir, 'plantilla-wm.xlsx');
             const buffer = Buffer.from(fileContentBuffer);
             await fs.writeFile(targetPath, buffer);
-            logToRenderer(`main.js: Successfully wrote ${buffer.length} bytes to ${targetPath}.`);
+            logApp(`main.js: Successfully wrote ${buffer.length} bytes to ${targetPath}.`);
             return { success: true };
         } catch (error) {
-            logToRenderer('error', 'Failed to write Excel file:', error);
+            logApp('error', 'Failed to write Excel file:', error);
             return { success: false, error: error.message };
         }
     });
@@ -1525,7 +1560,7 @@ if (!gotTheLock) {
             const result = await whatsappLogic.getExcelHeaders(excelPathToUse);
             return { success: true, ...result, path: excelPathToUse };
         } catch (error) {
-            logToRenderer('error', 'Failed to get Excel headers:', error);
+            logApp('error', 'Failed to get Excel headers:', error);
             return { success: false, error: error.message };
         }
     });
@@ -1545,7 +1580,7 @@ if (!gotTheLock) {
             const firstRow = await whatsappLogic.getFirstExcelRow(excelPathToUse);
             return { success: true, firstRow };
         } catch (error) {
-            logToRenderer('error', 'Failed to get first Excel row:', error);
+            logApp('error', 'Failed to get first Excel row:', error);
             return { success: false, error: error.message };
         }
     });
@@ -1578,7 +1613,7 @@ if (!gotTheLock) {
                 total: campaign.total
             });
             await fs.writeFile(filePath, workbookToBuffer(workbook));
-            logToRenderer('info', `main.js: Exported ${count} undelivered contacts (all original columns: ${fullColumns})`);
+            logApp('info', `main.js: Exported ${count} undelivered contacts (all original columns: ${fullColumns})`);
             return {
                 success: true,
                 count,
@@ -1588,7 +1623,7 @@ if (!gotTheLock) {
                 folder: path.basename(path.dirname(filePath))
             };
         } catch (error) {
-            logToRenderer('error', 'main.js: Failed to export undelivered contacts:', error.message);
+            logApp('error', 'main.js: Failed to export undelivered contacts:', error.message);
             return { success: false, reason: 'error' };
         }
     });
@@ -1599,6 +1634,11 @@ if (!gotTheLock) {
         if (diagnosticInFlight) return { success: false, kind: 'busy' };
         if (note !== undefined && note !== null && typeof note !== 'string') {
             return { success: false, kind: 'server' };
+        }
+        if (TEST_MODE) {
+            // Con el número de prueba no sale nada hacia el servidor: se simula la respuesta.
+            logger.info('main.js: Diagnostic simulated in test mode');
+            return { success: true, code: 'PX-PRUEBA' };
         }
         diagnosticInFlight = true;
         try {
@@ -1628,14 +1668,14 @@ if (!gotTheLock) {
 
     // Handler for log messages from renderer
     ipcMain.on('log-message', (event, message) => {
-        logToRenderer('info', message);
+        logApp('info', String(message));
     });
 
     // Handler for forcing the app to quit without confirmation
     ipcMain.handle('forceQuitApp', () => {
         const campaign = whatsappLogic.getCampaignStatus();
         if (campaignPersistence.saveFull(campaign)) {
-            logToRenderer('info', 'main.js: Persisted campaign state on force quit.', summarizeCampaignForLog(campaign));
+            logApp('info', 'main.js: Persisted campaign state on force quit.', summarizeCampaignForLog(campaign));
         }
         app.isQuitting = true;
         app.quit();
@@ -1643,25 +1683,25 @@ if (!gotTheLock) {
 
     // Handler for resetting license data
     ipcMain.handle('reset-license-data', () => {
-        logToRenderer('info', 'main.js: Starting license data reset');
+        logApp('info', 'main.js: Starting license data reset');
         try {
             const licenseStore = new Store({ name: 'license-data' });
             const clearStart = Date.now();
             licenseStore.clear();
             const clearEnd = Date.now();
-            logToRenderer('info', `main.js: License store cleared in ${clearEnd - clearStart}ms`);
-            logToRenderer('info', 'main.js: License data reset successfully');
+            logApp('info', `main.js: License store cleared in ${clearEnd - clearStart}ms`);
+            logApp('info', 'main.js: License data reset successfully');
             return { success: true, message: 'License data reset successfully' };
         } catch (error) {
-            logToRenderer('error', 'main.js: Error during license data reset:', error);
-            logToRenderer('error', 'main.js: Error resetting license data:', error);
+            logApp('error', 'main.js: Error during license data reset:', error);
+            logApp('error', 'main.js: Error resetting license data:', error);
             return { success: false, error: error.message };
         }
     });
 
     // Handler for recalculating days remaining in cached license
     ipcMain.handle('recalculate-days-remaining', () => {
-        logToRenderer('info', 'main.js: Starting days remaining recalculation');
+        logApp('info', 'main.js: Starting days remaining recalculation');
         try {
             const licenseStore = new Store({ name: 'license-data' });
             const cachedLicense = licenseStore.get('license');
@@ -1680,7 +1720,7 @@ if (!gotTheLock) {
             const timeDiff = endTime - currentTime;
             const daysRemaining = Math.max(0, Math.floor(timeDiff / (24 * 60 * 60)));
 
-            logToRenderer('info', 'main.js: Recalculation details:', {
+            logApp('info', 'main.js: Recalculation details:', {
                 currentTime,
                 endTime,
                 timeDiff,
@@ -1692,12 +1732,12 @@ if (!gotTheLock) {
             const updatedLicense = { ...cachedLicense, days_remaining: daysRemaining };
             licenseStore.set('license', updatedLicense);
 
-            logToRenderer('info', `main.js: Recalculated days remaining: ${daysRemaining}`);
-            logToRenderer('info', 'main.js: Days remaining recalculated successfully:', daysRemaining);
+            logApp('info', `main.js: Recalculated days remaining: ${daysRemaining}`);
+            logApp('info', 'main.js: Days remaining recalculated successfully:', daysRemaining);
             return { success: true, days_remaining: daysRemaining };
         } catch (error) {
-            logToRenderer('error', 'main.js: Error recalculating days remaining:', error);
-            logToRenderer('error', 'main.js: Error recalculating days remaining:', error);
+            logApp('error', 'main.js: Error recalculating days remaining:', error);
+            logApp('error', 'main.js: Error recalculating days remaining:', error);
             return { success: false, error: error.message };
         }
     });
@@ -1707,31 +1747,31 @@ if (!gotTheLock) {
     // Handler to manually check for updates
     ipcMain.handle('check-for-updates', () => {
         if (app.isPackaged) {
-            logToRenderer('info', 'Manual update check requested');
+            logApp('info', 'Manual update check requested');
             autoUpdater.checkForUpdatesAndNotify();
         } else {
-            logToRenderer('info', 'Update check skipped - development mode');
+            logApp('info', 'Update check skipped - development mode');
         }
     });
 
     // Handler to manually download update
     ipcMain.handle('download-update', () => {
         if (app.isPackaged) {
-            logToRenderer('info', 'Manual update download requested');
+            logApp('info', 'Manual update download requested');
             autoUpdater.downloadUpdate();
         } else {
-            logToRenderer('info', 'Update download skipped - development mode');
+            logApp('info', 'Update download skipped - development mode');
         }
     });
 
     // Handler to manually install update
     ipcMain.handle('install-update', () => {
         if (app.isPackaged) {
-            logToRenderer('info', 'Manual update install requested');
+            logApp('info', 'Manual update install requested');
             app.isQuitting = true;
             autoUpdater.quitAndInstall(true, true); // (isSilent, isForceRunAfter)
         } else {
-            logToRenderer('info', 'Update install skipped - development mode');
+            logApp('info', 'Update install skipped - development mode');
         }
     });
 }
