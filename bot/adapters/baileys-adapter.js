@@ -54,13 +54,20 @@ const NUMBER_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;  // entries expire after 7 
 const NUMBER_CACHE_MAX_ENTRIES = 200000;              // hard cap to bound disk/memory usage
 const NUMBER_CACHE_SAVE_DEBOUNCE_MS = 5000;           // coalesce disk writes
 
+const WA_VERSION_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+let waVersionCache = null; // { version, source, fetchedAt }
+
 /**
  * Fetch the latest WhatsApp Web version with multiple fallback sources.
- * Order: 1) WhatsApp sw.js (direct) → 2) Baileys GitHub repo → 3) Hardcoded fallback
+ * Results are cached for 10 minutes to avoid repeated HTTP calls during reconnections.
+ * Order: 1) Cache → 2) WhatsApp sw.js (direct) → 3) Baileys GitHub repo → 4) Hardcoded fallback
  * @param {object} [logger] - Optional Winston logger for persistent logging
  * @returns {Promise<{version: number[], source: string}>}
  */
 async function fetchWAVersion(logger) {
+    if (waVersionCache && (Date.now() - waVersionCache.fetchedAt) < WA_VERSION_CACHE_TTL_MS) {
+        return { version: waVersionCache.version, source: waVersionCache.source + ' (cached)' };
+    }
     const log = (level, msg) => {
         console.log(msg);
         if (logger) logger[level]?.(msg);
@@ -84,6 +91,7 @@ async function fetchWAVersion(logger) {
                 const revision = parseInt(match[1]);
                 const version = [2, 3000, revision];
                 log('info', `fetchWAVersion: Got version from WhatsApp sw.js: ${version.join('.')}`);
+                waVersionCache = { version, source: 'whatsapp-sw.js', fetchedAt: Date.now() };
                 return { version, source: 'whatsapp-sw.js' };
             }
         }
@@ -96,6 +104,7 @@ async function fetchWAVersion(logger) {
         const versionInfo = await fetchLatestBaileysVersion();
         if (versionInfo?.version?.length === 3) {
             log('info', `fetchWAVersion: Got version from Baileys repo: ${versionInfo.version.join('.')}`);
+            waVersionCache = { version: versionInfo.version, source: 'baileys-repo', fetchedAt: Date.now() };
             return { version: versionInfo.version, source: 'baileys-repo' };
         }
     } catch (err) {

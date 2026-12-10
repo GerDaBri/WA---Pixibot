@@ -572,11 +572,6 @@ if (!gotTheLock) {
                     timeout: 2000
                 },
                 {
-                    name: 'Liberando recursos...',
-                    fn: () => whatsappLogic.forceReleaseChromeProcesses(),
-                    timeout: 15000
-                },
-                {
                     name: 'Desconectando WhatsApp...',
                     fn: () => whatsappLogic.destroyClientInstance(),
                     timeout: 30000

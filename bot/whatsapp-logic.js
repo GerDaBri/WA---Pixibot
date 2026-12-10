@@ -1573,7 +1573,9 @@ async function sendContacts(run, isNewCampaign) {
 
         campaignState.pendingSend = null;
 
+        let lastSendOk = false;
         if (!sendError) {
+            lastSendOk = true;
             logger?.info(`Message Send: Successfully sent message to ${numero} in ${Date.now() - sendStartTime}ms`);
 
             logCallback(`[${i + 1}] ${numero}: enviado`);
@@ -1661,9 +1663,10 @@ async function sendContacts(run, isNewCampaign) {
             notifyProgress();
         }
 
-        // Handle scheduled pause
+        // Handle scheduled pause — only after a successful send, so failures at a
+        // multiple of pausaCada don't re-trigger the pause on every iteration.
         const isLastMessage = (i === campaignState.totalContacts - 1);
-        if (campaignState.sentCount > 0 && campaignState.sentCount % pausaCada === 0 && !isLastMessage) {
+        if (lastSendOk && campaignState.sentCount > 0 && campaignState.sentCount % pausaCada === 0 && !isLastMessage) {
             const tiempoPausa = tiempoAleatorio(pausaMinima * 60000, pausaMaxima * 60000);
             const tiempoFormateado = formatearTiempo(tiempoPausa);
             logCallback(`Pausa programada de ${tiempoFormateado}. Enviados hasta ahora: ${campaignState.sentCount}`);
@@ -1814,9 +1817,14 @@ function getCampaignStatus() {
 function updateActiveCampaignConfig(newConfig) {
     if (campaignState.status === 'paused') {
         console.log("whatsapp-logic: Updating active campaign configuration...");
-        campaignState.config = { ...campaignState.config, ...newConfig };
+        // currentIndex is tied to sentCount and the failed list; changing it while
+        // paused would desync the counters and risk resending or skipping contacts.
+        const { currentIndex, ...safeConfig } = newConfig;
+        if (currentIndex !== undefined) {
+            console.warn('whatsapp-logic: Ignoring currentIndex change — not allowed while campaign is paused');
+        }
+        campaignState.config = { ...campaignState.config, ...safeConfig };
         notifyProgress();
-        // Return the full campaign status object
         return getCampaignStatus();
     }
 
@@ -2116,60 +2124,6 @@ async function getFirstExcelRow(excelPath) {
 }
 
 // ============================================================================
-// LEGACY COMPATIBILITY STUBS (Puppeteer-related, now no-ops)
-// ============================================================================
-
-// These functions are no longer needed with Baileys but are kept for API compatibility
-
-function registerBotProcess(pid) {
-    // No-op: Baileys doesn't use browser processes
-}
-
-function unregisterBotProcess(pid) {
-    // No-op: Baileys doesn't use browser processes
-}
-
-function clearBotProcesses() {
-    // No-op: Baileys doesn't use browser processes
-}
-
-function monitorBotProcesses() {
-    // No-op: Baileys doesn't use browser processes
-}
-
-function startProcessMonitoring() {
-    // No-op: Baileys doesn't use browser processes
-}
-
-function stopProcessMonitoring() {
-    // No-op: Baileys doesn't use browser processes
-}
-
-async function safeLogoutWithEBUSYHandling(clientInstance, maxRetries = 3) {
-    // Simplified: Just logout through adapter
-    if (adapter) {
-        try {
-            await adapter.logout();
-            return true;
-        } catch (error) {
-            logger?.error(`Safe Logout: Error: ${error.message}`);
-            return false;
-        }
-    }
-    return true;
-}
-
-async function forceReleaseChromeProcesses() {
-    // No-op: Baileys doesn't use Chrome
-    return true;
-}
-
-async function aggressiveSessionCleanup(sessionPath, maxRetries = 3) {
-    // Simplified: Just delete the session folder
-    return safeDeletePath(sessionPath, maxRetries);
-}
-
-// ============================================================================
 // MODULE EXPORTS
 // ============================================================================
 
@@ -2205,15 +2159,5 @@ module.exports = {
     // Tests only
     setAdapterForTesting,
     enableTestMode,
-    getTestMode,
-    // Legacy compatibility (Puppeteer-related, now no-ops)
-    safeLogoutWithEBUSYHandling,
-    forceReleaseChromeProcesses,
-    aggressiveSessionCleanup,
-    registerBotProcess,
-    unregisterBotProcess,
-    clearBotProcesses,
-    monitorBotProcesses,
-    startProcessMonitoring,
-    stopProcessMonitoring
+    getTestMode
 };
