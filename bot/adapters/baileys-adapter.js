@@ -560,10 +560,33 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
                 this.emit('auth_failure', 'LOGOUT');
                 this.emit('disconnected', 'LOGOUT');
             } else if (statusCode === DisconnectReason.badSession) {
-                // Bad session - needs re-auth
-                console.log('baileys-adapter: Bad session, clearing and requesting new auth');
-                this.qrShownButNotScanned = false;
-                this._clearSessionAndReconnect();
+                // Server internal error (500). Baileys docs: "the session is not known to be
+                // bad: WhatsApp Web reconnects with backoff and keeps the credentials."
+                // Do NOT clear session — reconnect keeping credentials.
+                this.reconnectAttempts++;
+                console.log(`baileys-adapter: Server error (500), reconnecting with backoff (${this.reconnectAttempts}/${this.maxReconnectAttempts})...`);
+                this.externalLogger?.warn(`Baileys Adapter: Server error (500), reconnect attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts}`);
+
+                if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+                    console.log('baileys-adapter: Max reconnect attempts for server error, giving up');
+                    this.externalLogger?.error('Baileys Adapter: Cannot recover from server error after max attempts');
+                    this.emit('disconnected', 'connection_closed');
+                    return;
+                }
+
+                const delay = 3000 * this.reconnectAttempts;
+                setTimeout(async () => {
+                    if (!this.isDestroying) {
+                        if (this._hasValidCredentials()) {
+                            const success = await this._silentReconnect();
+                            if (!success) {
+                                this._reconnect();
+                            }
+                        } else {
+                            this._reconnect();
+                        }
+                    }
+                }, delay);
             } else if (statusCode === 515) {
                 // QR expired - this is normal, just reconnect for a new QR
                 console.log('baileys-adapter: QR code expired (515), reconnecting for new QR...');
@@ -611,6 +634,14 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
                         this._reconnect();
                     }
                 }, delay);
+            } else if (statusCode === DisconnectReason.connectionReplaced) {
+                // Another WhatsApp Web session replaced this one (440).
+                // Credentials are still valid — don't clear them. Don't reconnect either:
+                // the other session will keep replacing us. Let the user close it and re-connect.
+                console.log('baileys-adapter: Connection replaced by another session (440)');
+                this.externalLogger?.info('Baileys Adapter: Session replaced by another WhatsApp Web client — not reconnecting');
+                this.connectionState = 'disconnected';
+                this.emit('disconnected', 'REPLACED');
             } else if (shouldReconnect && this.reconnectAttempts < this.maxReconnectAttempts) {
                 // Attempt reconnection for authenticated sessions
                 this.reconnectAttempts++;
@@ -1516,6 +1547,15 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
                     return;
                 }
 
+                // Check WebSocket is actually open, not just the object existing
+                const wsState = this.sock.ws?.readyState;
+                if (wsState !== undefined && wsState !== 1) { // 1 = OPEN
+                    console.log(`baileys-adapter: Health check failed - WebSocket readyState: ${wsState}`);
+                    this.externalLogger?.warn(`Baileys Adapter: Health check detected stale WebSocket (state: ${wsState})`);
+                    this._handleHealthCheckFailure();
+                    return;
+                }
+
                 // Update activity time if we're still connected
                 this.lastActivityTime = Date.now();
 
@@ -1761,7 +1801,14 @@ class BaileysAdapter extends BaseWhatsAppAdapter {
             return false;
         }
 
-        // Additional check: verify we can access socket state
+        // Check WebSocket is actually open
+        const wsState = this.sock.ws?.readyState;
+        if (wsState !== undefined && wsState !== 1) { // 1 = OPEN
+            console.log(`baileys-adapter: WebSocket not open (readyState: ${wsState}) - connection stale`);
+            return false;
+        }
+
+        // Verify we can access socket state
         try {
             const user = this.sock.user;
             if (user && user.id) {
