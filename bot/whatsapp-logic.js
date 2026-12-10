@@ -512,6 +512,9 @@ function processMessageVariables(message, contactData) {
         processed = processed.replace(regex, value !== undefined && value !== null ? String(value) : '');
     }
 
+    // Remove any remaining {{...}} placeholders that had no matching column or empty cell
+    processed = processed.replace(/\{\{[^}]+\}\}/g, '');
+
     logger?.info(`[whatsapp-logic]: Message Variable Processing: Mensaje procesado exitosamente. Variables reemplazadas: ${processed !== message ? 'Sí' : 'No'}`);
 
     return processed;
