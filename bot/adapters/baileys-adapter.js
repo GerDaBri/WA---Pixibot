@@ -46,20 +46,8 @@ const AUDIO_EXTENSIONS = ['.mp3', '.ogg', '.wav'];
 // resort when both dynamic sources (WhatsApp sw.js and the Baileys repo) are unreachable.
 // Using a version that is too OLD makes WhatsApp reject the connection with a 405 error.
 // Verified current on 2026-06-15: [2, 3000, 1035194821] (matches fetchLatestBaileysVersion).
-// We also compare against the version bundled with the installed Baileys library and keep
-// whichever revision is higher, so upgrading the library can only raise this floor — never
-// lower it — and the fallback stays reasonably fresh as the dependency is updated.
-// Source: https://github.com/WhiskeySockets/Baileys/blob/master/src/Defaults/baileys-version.json
-let FALLBACK_WA_VERSION = [2, 3000, 1035194821];
-try {
-    const bundledVersion = require('@whiskeysockets/baileys/lib/Defaults/baileys-version.json');
-    if (Array.isArray(bundledVersion?.version) && bundledVersion.version.length === 3 &&
-        bundledVersion.version[2] > FALLBACK_WA_VERSION[2]) {
-        FALLBACK_WA_VERSION = bundledVersion.version;
-    }
-} catch (err) {
-    // Bundled version file not available (library restructured) - keep hardcoded fallback
-}
+// Last resort when both WhatsApp sw.js and fetchLatestBaileysVersion() are unreachable
+const FALLBACK_WA_VERSION = [2, 3000, 1035194821];
 
 // Persistent number-validation cache tuning (anti-ban: avoid re-querying onWhatsApp())
 const NUMBER_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;  // entries expire after 7 days
