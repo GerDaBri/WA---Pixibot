@@ -1131,38 +1131,10 @@ if (!gotTheLock) {
                             const serverResponseEnd = Date.now();
                             logApp('info', `main.js: Server response received, total time: ${serverResponseEnd - serverRequestStart}ms`);
 
-                            // ENHANCED DIAGNOSTIC LOGGING - Validate response before parsing
-                            const responseTimestamp = new Date().toISOString();
-                            logApp('info', `main.js: DIAGNOSTIC - Response received at: ${responseTimestamp}`);
-                            logApp('info', `main.js: DIAGNOSTIC - Response status code: ${res.statusCode}`);
-                            logApp('info', `main.js: DIAGNOSTIC - Content-Type: ${res.headers['content-type']}`);
-                            logApp('info', `main.js: DIAGNOSTIC - Response data length: ${data.length} bytes`);
-                            logApp('info', `main.js: DIAGNOSTIC - Response headers:`, res.headers);
-                            logApp('info', `main.js: DIAGNOSTIC - Response data preview (first 200 chars): ${redactTokens(data).substring(0, 200)}`);
+                            logApp('info', `main.js: License server responded: status=${res.statusCode}, ${data.length} bytes, ${serverResponseEnd - serverRequestStart}ms`);
 
-                            // Check if response looks like HTML error page
-                            const isHtmlResponse = data.trim().startsWith('<') && data.includes('</html>');
-                            if (isHtmlResponse) {
-                                logApp('error', `main.js: DIAGNOSTIC - Server returned HTML instead of JSON! This indicates a server error.`);
-                                logApp('error', `main.js: DIAGNOSTIC - HTML Response (first 500 chars): ${data.substring(0, 500)}`);
-                                logApp('error', `main.js: DIAGNOSTIC - Full response length: ${data.length}, suggesting server error page`);
-                            }
-
-                            // Additional diagnostic checks for common issues
-                            if (data.length === 0) {
-                                logApp('error', `main.js: DIAGNOSTIC - Empty response body received - possible network issue`);
-                            }
-
-                            if (res.statusCode >= 500) {
-                                logApp('error', `main.js: DIAGNOSTIC - Server error (5xx) - backend service issue`);
-                            }
-
-                            if (res.statusCode === 404) {
-                                logApp('error', `main.js: DIAGNOSTIC - Endpoint not found (404) - check server URL and endpoint path`);
-                            }
-
-                            if (res.statusCode === 401 || res.statusCode === 403) {
-                                logApp('error', `main.js: DIAGNOSTIC - Authentication/Authorization error (${res.statusCode}) - check token validity`);
+                            if (res.statusCode >= 400) {
+                                logApp('error', `main.js: License check HTTP ${res.statusCode}: ${redactTokens(data).substring(0, 300)}`);
                             }
 
                             try {
@@ -1173,12 +1145,6 @@ if (!gotTheLock) {
                                     licenseStore.set('auth_token', response.token);
                                     logApp('info', 'main.js: License server issued a renewed token; stored it in place of the previous one');
                                 }
-
-                                // DIAGNOSTIC LOGGING - Validate parsed response structure
-                                logApp('info', `main.js: DIAGNOSTIC - Parsed response keys: ${Object.keys(response || {}).join(', ')}`);
-                                logApp('info', `main.js: DIAGNOSTIC - Response.valid: ${response?.valid} (type: ${typeof response?.valid})`);
-                                logApp('info', `main.js: DIAGNOSTIC - Response.license exists: ${!!response?.license}`);
-                                logApp('info', `main.js: DIAGNOSTIC - Response.license keys: ${response?.license ? Object.keys(response.license).join(', ') : 'N/A'}`);
 
                                 if (res.statusCode === 200 && response.valid && response.license) {
                                     // Handle new response format with detailed license info
@@ -1216,7 +1182,7 @@ if (!gotTheLock) {
                                         // Update cache with fresh calculated days_remaining
                                         const licenseToStore = { ...response.license, days_remaining: daysRemaining };
                                         licenseStore.set('license', licenseToStore);
-                                        licenseStore.set('user', response.user);
+                                        if (response.user !== undefined) licenseStore.set('user', response.user);
                                         licenseStore.set('server_time', validateServerTime(response.server_time));
                                         licenseStore.set('last_check', Date.now());
                                         logApp('info', 'main.js: License check - stored fresh days_remaining:', daysRemaining);
@@ -1253,26 +1219,8 @@ if (!gotTheLock) {
                                         });
                                     }
                                 } else {
-                                    // DIAGNOSTIC LOGGING - Detailed analysis of why response is considered invalid
-                                    logApp('error', `main.js: DIAGNOSTIC - Response considered invalid. Debugging details:`);
-                                    logApp('error', `main.js: DIAGNOSTIC - Status code: ${res.statusCode} (expected: 200)`);
-                                    logApp('error', `main.js: DIAGNOSTIC - Response.valid: ${response?.valid} (expected: true)`);
-                                    logApp('error', `main.js: DIAGNOSTIC - Response.license exists: ${!!response?.license} (expected: true)`);
-                                    logApp('error', `main.js: DIAGNOSTIC - Full response object:`, redactTokenField(response));
+                                    logApp('error', `main.js: License check rejected: status=${res.statusCode} valid=${response?.valid} license=${!!response?.license} message=${response?.message || '-'}`);
 
-                                    // Additional diagnostics for common issues
-                                    if (res.statusCode !== 200) {
-                                        logApp('error', `main.js: DIAGNOSTIC - HTTP error code ${res.statusCode} indicates server-side issue`);
-                                    }
-                                    if (response?.valid === false) {
-                                        logApp('error', `main.js: DIAGNOSTIC - Server explicitly returned valid: false`);
-                                        logApp('error', `main.js: DIAGNOSTIC - Server message: ${response?.message || 'No message provided'}`);
-                                    }
-                                    if (!response?.license && response?.valid !== false) {
-                                        logApp('error', `main.js: DIAGNOSTIC - Missing license object in response`);
-                                    }
-
-                                    // Check if server returned 403 with valid: false - treat as no_license to allow login
                                     const is403WithValidFalse = res.statusCode === 403 && response?.valid === false;
 
                                     resolve({
@@ -1290,21 +1238,14 @@ if (!gotTheLock) {
                                     });
                                 }
                             } catch (e) {
-                                // DIAGNOSTIC LOGGING - JSON parsing errors
-                                logApp('error', `main.js: DIAGNOSTIC - JSON parsing failed. This is likely the root cause of server_invalid!`);
-                                logApp('error', `main.js: DIAGNOSTIC - Parse error: ${e.message}`);
-                                logApp('error', `main.js: DIAGNOSTIC - Raw data that failed to parse (first 500 chars): ${redactTokens(data).substring(0, 500)}`);
-                                logApp('error', `main.js: DIAGNOSTIC - Data length: ${data.length}, Content-Type: ${res.headers['content-type']}`);
-
-                                // Check if it's HTML error response
-                                if (data.trim().startsWith('<')) {
-                                    logApp('error', `main.js: DIAGNOSTIC - Server returned HTML error page instead of JSON`);
-                                    logApp('error', `main.js: DIAGNOSTIC - This usually means: 500 Internal Server Error, 404 Not Found, or authentication failure`);
+                                const isSyntaxError = e instanceof SyntaxError;
+                                logApp('error', `main.js: License check error (${isSyntaxError ? 'JSON parse' : 'store/logic'}): ${e.message}`);
+                                if (isSyntaxError) {
+                                    logApp('error', `main.js: Raw response (first 500 chars): ${redactTokens(data).substring(0, 500)}`);
                                 }
 
                                 // If server check fails, use cached license validation
                                 const validation = validateCachedLicense(cachedLicense, licenseStore);
-                                logApp('info', `main.js: DIAGNOSTIC - Falling back to cached license validation:`, validation);
                                 resolve(validation);
                             }
                         });
